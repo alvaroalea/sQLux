@@ -257,9 +257,11 @@ rw32 ReadLong(aw32 addr)
 	return (w32)RL((Ptr)memBase + addr); /* make sure it is signed */
 }
 
+extern void xc_prof_write(uint32_t addr, uint8_t val);   /* profile patch: iexl_general.c */
 void WriteByte(aw32 addr, aw8 d)
 {
 	addr &= ADDR_MASK;
+	if (addr >= 4 && addr < 12) { xc_prof_write(addr, (uint8_t)d); return; }
 
 	if (qimi_is_reg(addr)) {
 		qimi_write_byte(addr, d);

@@ -105,8 +105,39 @@ static void reattach_console(void)
 }
 #endif
 
+/* --- profile patch: SIGUSR1 vuelca la pantalla del QL (memoria de video) to the file in SQLUX_DUMP (SQLUX_DUMPBASE = start address); SIGUSR2 presses/releases the QL keys listed in the file SQLUX_KEYS (lines 'd<code>' / 'u<code>') --- */
+#include <signal.h>
+#include "QL68000.h"
+#include "QL_screen.h"
+static void hq_dump(int sig)
+{
+	const char *p = getenv("SQLUX_DUMP");
+	FILE *f;
+	(void)sig;
+	if (!p) return;
+	f = fopen(p, "wb");
+	if (f) { { const char *bs = getenv("SQLUX_DUMPBASE"); long lo = bs ? strtol(bs, NULL, 0) : qlscreen.qm_lo; fwrite((uint8_t *)memBase + lo, 1, qlscreen.qm_len, f); } fclose(f); }
+}
+
+extern void hq_keyrow(int code, int press);
+static void hq_keys(int sig)
+{
+	const char *p = getenv("SQLUX_KEYS");
+	FILE *f;
+	char l[64];
+	int code;
+	(void)sig;
+	if (!p || !(f = fopen(p, "r"))) return;
+	while (fgets(l, sizeof(l), f))
+		if ((l[0] == 'd' || l[0] == 'u') && sscanf(l + 1, "%i", &code) == 1) hq_keyrow(code, l[0] == 'd');
+	fclose(f);
+	f = fopen(p, "w"); if (f) fclose(f);
+}
+
 int main(int argc, char *argv[])
 {
+	signal(SIGUSR1, hq_dump);
+	signal(SIGUSR2, hq_keys);
 #if __EMSCRIPTEN__
 	wasm_init_storage();
 #endif

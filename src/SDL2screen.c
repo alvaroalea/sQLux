@@ -1098,6 +1098,9 @@ static void SDLQLKeyrowChg(int code, int press)
 		ipc_lle_key(code, press);
 }
 
+/* profile patch: lets the QL keys be pressed and released from outside (SDL2main.c, SIGUSR2) */
+void hq_keyrow(int code, int press) { if (press && !ipc_lle_active()) queueKey(0, code, 0); SDLQLKeyrowChg(code, press); }
+
 /* Called when a physical modifier changes */
 static void SDLQLModsChanged(void)
 {

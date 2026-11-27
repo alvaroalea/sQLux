@@ -484,6 +484,38 @@ rw32 AREGP GetEA_mBad(ashort r)
  * is raised on time, as on a QL; UINT64_MAX at unlimited speed. */
 uint64_t ql_frame_end = UINT64_MAX;
 
+/* Profile patch (branch 'profile'): per-PC profile. Con SQLUX_PROF=fichero se acumulan los ciclos de cada instruccion por direccion; el programa
+   escribe en la ROM (direcciones 4 a 11, sin efecto en un QL real): 4 = marca de tiempo, 5 = volcar y borrar el perfil, 8-11 = base */
+uint32_t *xc_prof = NULL;
+/* SQLUX_PROF_LIB="lo hi" (relativos a la direccion que da el programa, la de main): los ciclos de esa zona (la biblioteca de C) se
+   apuntan a la ultima instruccion ejecutada fuera de ella, es decir, a quien la llamo */
+uint32_t xc_prof_lib_lo = 0, xc_prof_lib_hi = 0, xc_prof_last = 0;
+static long xc_prof_rel_lo, xc_prof_rel_hi;
+static uint32_t xc_prof_base;
+static uint64_t xc_prof_t0;
+void xc_prof_write(uint32_t addr, uint8_t val)
+{
+  static int init; static const char *path; FILE *f; uint32_t i;
+  if (!init) {
+    init = 1; path = getenv("SQLUX_PROF"); if (path) xc_prof = calloc(0x80000, sizeof(uint32_t));
+    if (getenv("SQLUX_PROF_LIB")) sscanf(getenv("SQLUX_PROF_LIB"), "%ld %ld", &xc_prof_rel_lo, &xc_prof_rel_hi);
+  }
+  if (!path) return;
+  if (addr >= 8) {
+    xc_prof_base = (xc_prof_base << 8) | val;
+    if (addr == 11 && xc_prof_rel_hi) { xc_prof_lib_lo = xc_prof_base + xc_prof_rel_lo; xc_prof_lib_hi = xc_prof_base + xc_prof_rel_hi; }
+    return;
+  }
+  if (!(f = fopen(path, "a"))) return;
+  if (addr == 4) fprintf(f, "MARK %d %llu\n", val, (unsigned long long)ql_cycles);
+  else if (addr == 5) {
+    fprintf(f, "DUMP %d %u %llu\n", val, xc_prof_base, (unsigned long long)(ql_cycles - xc_prof_t0));
+    for (i = 0; i < 0x80000; i++) if (xc_prof[i]) { fprintf(f, "%u %u\n", i * 2, xc_prof[i]); xc_prof[i] = 0; }
+    fprintf(f, "END\n"); xc_prof_t0 = ql_cycles;
+  }
+  fclose(f);
+}
+
 void ExecuteLoop(void)  /* fetch and dispatch loop */
 {
   while(--nInst>=0)
@@ -501,7 +533,14 @@ void ExecuteLoop(void)  /* fetch and dispatch loop */
         ql_cycles += cycles_extra((uw16)code);
       if (zx_contention)
         zx8301_insn(t0, (uint32_t)((Ptr)pc - (Ptr)memBase) - 2, cyc_pw[code]);
-      qlux_table[code]();
+      {
+        uint32_t xpc = (uint32_t)((Ptr)pc - (Ptr)memBase) - 2;
+        qlux_table[code]();
+        if (xc_prof && xpc < 0x100000) {
+          if (xpc >= xc_prof_lib_lo && xpc < xc_prof_lib_hi) xpc = xc_prof_last; else xc_prof_last = xpc;
+          xc_prof[xpc >> 1] += (uint32_t)(ql_cycles - t0);
+        }
+      }
 
       if (ql_cycles >= ql_snapshot_at) {
           ql_snapshot_at = UINT64_MAX;
