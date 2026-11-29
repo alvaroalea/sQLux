@@ -2039,6 +2039,28 @@ static void QLProcessJoystickButton(Sint32 which, Sint16 button, Sint16 pressed)
 }
 #endif
 
+/* PARCHE QMac (pruebas de drivers de raton): SQLUX_MOUSE="ms:dx,dy,b;ms:dx,dy,b..." mueve el raton emulado (QIMSI/QIMI/ICE/THOR)
+   a esos milisegundos desde el arranque, como si lo moviera el anfitrion; dx,dy relativos, b = botones */
+static void qmac_mouse_script(void)
+{
+	static const char *p;
+	static int init;
+	unsigned now = SDL_GetTicks();
+
+	if (!init) { p = getenv("SQLUX_MOUSE"); init = 1; }
+	while (p && *p) {
+		unsigned t; int dx, dy, b, n = 0;
+		if (sscanf(p, "%u:%d,%d,%d%n", &t, &dx, &dy, &b, &n) != 4) { p = NULL; break; }
+		if (now < t) break;
+		p += n; if (*p == ';') p++;
+		if (qimsi_mapped) { qimsi_move(dx, dy); qimsi_buttons(b); }
+		if (qimi_mapped) { qimi_move(dx, dy); qimi_buttons(b); }
+		if (ice_mapped) { ice_move(dx, dy); ice_buttons(b); }
+		if (thor_mapped) { thor_move(dx, dy); thor_buttons(b); }
+		fprintf(stderr, "QMAC_MOUSE %u %d %d %d\n", now, dx, dy, b);
+	}
+}
+
 void QLSDLProcessEvents(void)
 {
 	SDL_Event event;
@@ -2055,6 +2077,7 @@ void QLSDLProcessEvents(void)
 		// spinning (polling SDL_PollEvent kept a whole core busy). Key
 		// events and the refresh request (SDL_USEREVENT) wake it up at
 		// once; the timeout is only a safety net.
+		qmac_mouse_script();
 		if (!SDL_WaitEventTimeout(&event, 10)) {
 			continue;
 		}
