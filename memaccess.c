@@ -44,7 +44,7 @@ static void address_error(aw32 addr, int is_write)
 #define ZX_CONTEND_IO(n, w)                                                    \
 	do {                                                                   \
 		if (zx_contention)                                             \
-			zx8301_ram((n), (w));                                  \
+			zx8301_io((n), (w));                                   \
 	} while (0)
 
 /* Screen capture: the line the beam is scanning (SDL2screen.c) */
@@ -291,6 +291,7 @@ void WriteByte(aw32 addr, aw8 d)
 		return;
 
 	if (is_hw(addr)) {
+		ZX_CONTEND_IO(1, 1);
 		WriteHWByte(addr, d);
 	} else if (addr >= QL_SCREEN_BASE) {
 		ZX_CONTEND(addr, 1, 1);
@@ -331,6 +332,7 @@ void WriteWord(aw32 addr, aw16 d)
 		return;
 
 	if (is_hw(addr)) {
+		ZX_CONTEND_IO(2, 1);
 		WriteHWWord(addr, d);
 	} else if (addr >= QL_SCREEN_BASE) {
 		ZX_CONTEND(addr, 2, 1);
@@ -367,6 +369,7 @@ void WriteLong(aw32 addr, aw32 d)
 		return;
 
 	if (is_hw(addr)) {
+		ZX_CONTEND_IO(4, 1);
 		WriteHWWord(addr, d >> 16);
 		WriteHWWord(addr + 2, d);
 	} else if (addr >= QL_SCREEN_BASE) {

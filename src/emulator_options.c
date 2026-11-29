@@ -123,7 +123,7 @@ struct emuOpts emuOptions[] = {
 	{ "speed", "", "speed in factor of BBQL speed, 0.0 for full speed",
 	  EMU_OPT_CHAR, 0, "0.0" },
 	{ "cpu_timing", "",
-	  "CPU timing model: 68008 (original QL, default) or 68000 (16 bit bus)",
+	  "CPU timing model: 68008 (original QL, default), 68000 (16 bit bus, 16 MHz) or 68020 (32 bit bus, 25 MHz)",
 	  EMU_OPT_INT, 68008, NULL },
 	{ "zx8301_contention", "",
 	  "Emulate ZX8301 video RAM contention at SPEED 1 (1 = on, 0 = off)",

@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Cycle counted CPU timing: every instruction charges its real 68008 cycle cost, and `SPEED = 1` is now the 7.5 MHz clock of an original QL
 - Exact DIVU and DIVS timing when the divisor is a register, following the algorithm by Jorge Cwik
 - `CPU_TIMING` option to use 68000 (16 bit bus) instruction timings
+- `CPU_TIMING = 68000` and the new `68020` (32 bit bus) model a QL with an accelerator: 16 MHz and 25 MHz clocks (`SPEED` is multiplied by 2 and 8), the first 64K of RAM and the I/O on the 8 bit bus of the QL, the rest of the RAM and the ROM on the wide bus, and ZX8301 contention only on the writes to the first 64K
 - `tools/validate_cycles.py` to check the 68000 timing table against the Tom Harte ProcessorTests
 - Bit level microdrive emulation through the ZX8302 registers ($18020-$18023), translated from the MiSTer QL core. New options `MDV1`, `MDV2` (cartridge images) and `MDV_REVERSE`
 - Beam position counted in emulated clock cycles from each vertical sync, with lines of 64 us (63.2 us NTSC), used by the line by line screen capture and the memory contention. The first visible line is 32 lines after the frame interrupt, measured on a real QL (`ZX8301_VSYNC_LINES` option)

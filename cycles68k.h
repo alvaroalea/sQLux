@@ -6,7 +6,9 @@
  * 68008 (8 bit data bus) a word takes two 4 cycle byte accesses, a byte one
  * and a long word four. The same description therefore produces the 68000
  * table (which can be checked against the Tom Harte ProcessorTests) and the
- * 68008 table used for the QL.
+ * 68008 table used for the QL. The 68020 is approximated with the same
+ * internal cycles as the 68000 and a 32 bit bus: a long word is one 4 cycle
+ * access and the program is read two words at a time.
  */
 
 #ifndef CYCLES68K_H
@@ -20,6 +22,7 @@ extern "C" {
 
 #define CYC_CPU_68000 0
 #define CYC_CPU_68008 1
+#define CYC_CPU_68020 2        /* 32 bit bus, 68000 internal cycles */
 
 /* Instructions whose cost depends on the CPU state */
 enum {
@@ -46,7 +49,7 @@ extern uint8_t  cyc_pw[65536];
 /* Cost of accepting an autovectored interrupt */
 extern uint16_t cyc_interrupt;
 
-/* Build the tables for CYC_CPU_68000 or CYC_CPU_68008 */
+/* Build the tables for CYC_CPU_68000, CYC_CPU_68008 or CYC_CPU_68020 */
 void cycles_init(int cpu);
 
 /*

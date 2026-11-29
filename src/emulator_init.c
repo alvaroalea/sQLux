@@ -253,15 +253,21 @@ void emulatorInit()
 	init_iso();
 
 	/* CPU timing model: 68008 (original QL) or 68000 */
-	if (emulatorOptionInt("cpu_timing") == 68000) {
+	int cpu_timing = emulatorOptionInt("cpu_timing");
+	if (cpu_timing == 68000) {
 		cycles_init(CYC_CPU_68000);
-		printf("CPU timing: 68000 (16 bit bus)\n");
+		printf("CPU timing: 68000 (16 bit bus, 16 MHz at SPEED = 1)\n");
+	} else if (cpu_timing == 68020) {
+		cycles_init(CYC_CPU_68020);
+		printf("CPU timing: 68020 (32 bit bus, 25 MHz at SPEED = 1)\n");
 	} else {
+		cpu_timing = 68008;
 		cycles_init(CYC_CPU_68008);
 	}
-	/* ZX8301 RAM contention: only with the original 68008 */
-	zx8301_init(emulatorOptionInt("zx8301_contention") &&
-		    emulatorOptionInt("cpu_timing") != 68000,
+	/* ZX8301 RAM contention: on every RAM access with the original 68008,
+	 * on the writes to the first 64K with a 68000 or 68020 */
+	zx8301_set_cpu(cpu_timing);
+	zx8301_init(emulatorOptionInt("zx8301_contention"),
 		    emulatorOptionInt("ntsc"),
 		    emulatorOptionInt("zx8301_vsync_lines"));
 	mdv_init();

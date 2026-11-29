@@ -10,6 +10,8 @@
  *
  *   68000: cycles = in + 4 * (pw + rb + rw + 2*rl + wb + ww + 2*wl)
  *   68008: cycles = in + 4 * (2*pw + rb + 2*rw + 4*rl + wb + 2*ww + 4*wl)
+ *   68020: cycles = in + 4 * ((pw+1)/2 + rb + rw + rl + wb + ww + wl)
+ *          (approximation: 32 bit bus, no cache or pipeline overlap)
  *
  * DIVU/DIVS with a register divisor use the exact timing algorithm by Jorge
  * Cwik (checked on a real QL: DIVU 100000/7 takes 122 cycles, as measured).
@@ -46,7 +48,10 @@ typedef struct {
 static unsigned acc_cycles(const Acc *a)
 {
 	int units;
-	if (cyc_cpu == CYC_CPU_68000)
+	if (cyc_cpu == CYC_CPU_68020)
+		units = (a->pw + 1) / 2 + a->rb + a->rw + a->rl +
+			a->wb + a->ww + a->wl;
+	else if (cyc_cpu == CYC_CPU_68000)
 		units = a->pw + a->rb + a->rw + 2 * a->rl +
 			a->wb + a->ww + 2 * a->wl;
 	else
@@ -930,8 +935,12 @@ unsigned cycles_dynamic(uint16_t op, int cond, const int32_t *dregs,
 
 int main(int argc, char **argv)
 {
-	int cpu = (argc > 1 && !strcmp(argv[1], "68000")) ? CYC_CPU_68000
-							  : CYC_CPU_68008;
+	int cpu = CYC_CPU_68008;
+
+	if (argc > 1 && !strcmp(argv[1], "68000"))
+		cpu = CYC_CPU_68000;
+	else if (argc > 1 && !strcmp(argv[1], "68020"))
+		cpu = CYC_CPU_68020;
 	cycles_init(cpu);
 
 	if (argc > 2) {
