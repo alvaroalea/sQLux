@@ -207,7 +207,7 @@ add_executable(
   args/src/args.c
   inih/ini.c)
 if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$")
-  target_sources(sqlux PRIVATE src/mcp_bridge.c)
+  target_sources(sqlux PRIVATE src/mcp_bridge.c src/pc_profile.c)
   target_compile_definitions(sqlux PRIVATE SQLUX_MCP_BRIDGE)
   install(PROGRAMS tools/sqlux-mcp.py DESTINATION bin RENAME sqlux-mcp)
 endif()

@@ -1895,6 +1895,15 @@ static bool QLSDProcessKey(SDL_Keysym *keysym, int pressed)
 }
 
 #ifdef SQLUX_MCP_BRIDGE
+/* Press or release a key by its QL key code (the bit position in the keyboard
+ * matrix: 8 * (7 - row) + column), so several keys can be held at once. */
+void QLSDLMCPKeyrow(int code, int press)
+{
+	if (press && !ipc_lle_active())
+		queueKey(0, code, 0);
+	SDLQLKeyrowChg(code, press);
+}
+
 int QLSDLMCPKey(SDL_Keycode key, unsigned modifiers, int pressed)
 {
 	SDL_Keysym keysym = { .scancode = SDL_GetScancodeFromKey(key), .sym = key };

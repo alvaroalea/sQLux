@@ -14,6 +14,9 @@
 #include "ipc.h"
 #include "cycles68k.h"
 #include "zx8301.h"
+#ifdef SQLUX_MCP_BRIDGE
+#include "pc_profile.h"
+#endif
 extern unsigned hw_trace_irq_taken[8];   /* general.c, HW_TRACE */
 extern void ql_irq_accepted(int level);  /* general.c */
 extern void hw_trace_sample(void);       /* general.c, HW_TRACE >= 3 */
@@ -501,6 +504,13 @@ void ExecuteLoop(void)  /* fetch and dispatch loop */
         ql_cycles += cycles_extra((uw16)code);
       if (zx_contention)
         zx8301_insn(t0, (uint32_t)((Ptr)pc - (Ptr)memBase) - 2, cyc_pw[code]);
+#ifdef SQLUX_MCP_BRIDGE
+      if (pc_profile_counts) {
+          uint32_t ppc = (uint32_t)((Ptr)pc - (Ptr)memBase) - 2;
+          qlux_table[code]();
+          pc_profile_account(ppc, (uint32_t)(ql_cycles - t0));
+      } else
+#endif
       qlux_table[code]();
 
       if (ql_cycles >= ql_snapshot_at) {

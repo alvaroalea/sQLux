@@ -42,6 +42,12 @@ regular SDL renderer with shaders disabled.
 | `read_memory` | Read 1–65,536 bytes at a decimal or hex QL address, such as `"0x20000"`. Returns base64-encoded raw backing bytes. Reads bypass memory-mapped I/O handlers. |
 | `read_screen_memory` | Return the active screen buffer as base64 with its address, byte length, dimensions, stride, display mode and blanking state. |
 | `capture_screen` | Return the latest completed guest video frame as a native-resolution PNG. Screen data is available after the guest starts drawing frames. |
+| `key_event` | Press or release one key by its QL key code (`include/qlkeys.h`), keeping the others held, to combine several keys or modifiers. |
+| `mouse_move` | Move the emulated mouse (`--mouse QIMSI`, `QIMI`, `ICE` or `THOR`) by `dx`, `dy` (−1000 to 1000), like a host mouse. Fails if no mouse is mapped. |
+| `mouse_buttons` | Hold the given `buttons` (`left`, `right`, `middle`) until the next call; an empty list releases all. The QIMI has no middle button. |
+| `profile_start` | Start counting 68008 cycles per instruction address, or reset the counters. Optional `lib_lo`/`lib_hi` charge the cycles spent in that address range (a C library, for example) to its caller. |
+| `profile_dump` | Return the `top` (default 100) busiest addresses with their cycles, the elapsed cycles and the number of distinct addresses, then clear the counters. While the profiler runs, byte writes by the guest to ROM addresses 4–11 (ignored by a real QL) talk to it: address 4 records a mark with the written value, address 5 closes a section (its 32 busiest addresses are kept with the value and the counters restart); both come back in `marks` and `sections`. |
+| `profile_stop` | Stop the profiler and free its counters. |
 
 <a id="releases-anchor"></a>
 # Releases

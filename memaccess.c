@@ -257,9 +257,20 @@ rw32 ReadLong(aw32 addr)
 	return (w32)RL((Ptr)memBase + addr); /* make sure it is signed */
 }
 
+#ifdef SQLUX_MCP_BRIDGE
+#include "pc_profile.h"
+#endif
+
 void WriteByte(aw32 addr, aw8 d)
 {
 	addr &= ADDR_MASK;
+#ifdef SQLUX_MCP_BRIDGE
+	/* ROM addresses 4-11: channel from the guest to the MCP profiler */
+	if (pc_profile_counts && addr >= 4 && addr < 12) {
+		pc_profile_guest_write(addr, (uint8_t)d);
+		return;
+	}
+#endif
 
 	if (qimi_is_reg(addr)) {
 		qimi_write_byte(addr, d);

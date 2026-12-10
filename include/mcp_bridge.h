@@ -8,5 +8,6 @@ int mcp_bridge_poll(void);
 void mcp_bridge_capture(void);
 
 /* SDL input and display hooks used by the bridge. */
+void QLSDLMCPKeyrow(int code, int press);
 int QLSDLMCPKey(SDL_Keycode key, unsigned modifiers, int pressed);
 int QLSDLCaptureRGBA(uint32_t *pixels);

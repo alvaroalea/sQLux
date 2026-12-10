@@ -14,7 +14,9 @@ import zlib
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MODIFIERS = {"alt": 1, "ctrl": 2, "shift": 4}
-KEY, MEMORY, SCREEN_MEMORY, SCREEN_IMAGE = range(1, 5)
+BUTTONS = {"left": 1, "right": 2, "middle": 4}
+(KEY, MEMORY, SCREEN_MEMORY, SCREEN_IMAGE, MOUSE_MOVE, MOUSE_BUTTONS,
+ PROFILE_START, PROFILE_DUMP, PROFILE_STOP, KEYROW) = range(1, 11)
 
 
 def tool(name, description, properties, required=()):
@@ -69,6 +71,69 @@ TOOLS = [
         "Return the most recent completed QL video frame as a PNG at native resolution.",
         {},
     ),
+    tool(
+        "key_event",
+        "Press or release one key by its QL key code (8 * (7 - row) + column in the "
+        "keyboard matrix; see include/qlkeys.h), without releasing the others. Use it "
+        "to hold several keys or modifiers at once; each pressed key stays down until "
+        "released with pressed=false.",
+        {
+            "code": {"type": "integer", "minimum": 0, "maximum": 255},
+            "pressed": {"type": "boolean"},
+        },
+        ("code", "pressed"),
+    ),
+    tool(
+        "mouse_move",
+        "Move the emulated mouse (QIMSI, QIMI, ICE or THOR, whichever the "
+        "configuration maps) by a relative amount, as if the host mouse moved. "
+        "Fails if no mouse is mapped.",
+        {
+            "dx": {"type": "integer", "minimum": -1000, "maximum": 1000},
+            "dy": {"type": "integer", "minimum": -1000, "maximum": 1000},
+        },
+        ("dx", "dy"),
+    ),
+    tool(
+        "mouse_buttons",
+        "Set which buttons of the emulated mouse are held down; they stay in that "
+        "state until changed. An empty list releases all of them. The QIMI has no "
+        "middle button.",
+        {
+            "buttons": {
+                "type": "array", "items": {"enum": list(BUTTONS)},
+                "uniqueItems": True, "maxItems": 3,
+            },
+        },
+        ("buttons",),
+    ),
+    tool(
+        "profile_start",
+        "Start counting the 68008 cycles spent at each instruction address, or "
+        "reset the counters if already running. With lib_lo and lib_hi (absolute "
+        "addresses) the cycles spent inside that range, for example a C library, "
+        "are charged to the last address outside it, that is, to its caller.",
+        {
+            "lib_lo": {"type": "integer", "minimum": 0, "maximum": 0xFFFFFF},
+            "lib_hi": {"type": "integer", "minimum": 0, "maximum": 0xFFFFFF},
+        },
+    ),
+    tool(
+        "profile_dump",
+        "Return the busiest instruction addresses since profile_start or the "
+        "previous dump, then clear the counters. Each entry has the address and "
+        "its cycles. While the profiler runs, the guest program can also write "
+        "bytes to ROM addresses 4 to 11, which a real QL ignores: address 4 records "
+        "a mark (value and cycles since profile_start, returned in marks), address 5 "
+        "closes a section (the 32 busiest addresses are saved with the written value "
+        "in sections, and the counters restart).",
+        {"top": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 100}},
+    ),
+    tool(
+        "profile_stop",
+        "Stop the profiler and free its counters.",
+        {},
+    ),
 ]
 
 
@@ -81,6 +146,21 @@ def receive(channel, length):
             raise ConnectionError("sQLux closed the connection")
         remaining = remaining[count:]
     return data
+
+
+INVALID = {
+    KEY: "Unknown or unsupported key",
+    KEYROW: "code must be 0-255 and pressed a boolean",
+    MOUSE_MOVE: "Mouse movement out of range",
+    MOUSE_BUTTONS: "Invalid mouse buttons",
+    PROFILE_START: "lib_lo must not be above lib_hi",
+}
+UNAVAILABLE = {
+    MOUSE_MOVE: "No mouse is mapped in this sQLux configuration",
+    MOUSE_BUTTONS: "No mouse is mapped in this sQLux configuration",
+    PROFILE_START: "Could not allocate the profile counters",
+    PROFILE_DUMP: "The profiler is not running. Call profile_start first",
+}
 
 
 class Emulator:
@@ -124,10 +204,10 @@ class Emulator:
             self.channel.close()
             raise ValueError(f"sQLux connection failed: {error}") from error
         if status == 1:
-            raise ValueError("Unknown or unsupported key" if operation == KEY
-                             else "Memory range is outside the emulated backing store")
+            raise ValueError(INVALID.get(operation, "Memory range is outside the emulated backing store"))
         if status:
-            raise ValueError("Capture unavailable. The emulator may still be starting.")
+            raise ValueError(UNAVAILABLE.get(
+                operation, "Capture unavailable. The emulator may still be starting."))
         return data
 
 
@@ -193,6 +273,68 @@ def call_tool(emulator, name, args):
         length = integer(args["length"], 1, 65536, "length")
         data = emulator.request(MEMORY, address, length)
         result = {"address": address, "length": length, "data": encode(data)}
+    elif name == "key_event":
+        code = integer(args["code"], 0, 255, "code")
+        if type(args["pressed"]) is not bool:
+            raise ValueError("pressed must be a boolean")
+        emulator.request(KEYROW, code, int(args["pressed"]))
+        return text_result(f"QL key {code} {'pressed' if args['pressed'] else 'released'}")
+    elif name == "mouse_move":
+        dx = integer(args["dx"], -1000, 1000, "dx")
+        dy = integer(args["dy"], -1000, 1000, "dy")
+        emulator.request(MOUSE_MOVE, dx & 0xFFFFFFFF, dy & 0xFFFFFFFF)
+        return text_result(f"Moved the mouse by {dx},{dy}")
+    elif name == "mouse_buttons":
+        buttons = args["buttons"]
+        if (not isinstance(buttons, list)
+                or any(not isinstance(item, str) or item not in BUTTONS for item in buttons)
+                or len(set(buttons)) != len(buttons)):
+            raise ValueError("buttons must contain unique left, right or middle entries")
+        emulator.request(MOUSE_BUTTONS, sum(BUTTONS[item] for item in buttons))
+        return text_result("Mouse buttons held: " + (", ".join(buttons) or "none"))
+    elif name == "profile_start":
+        low = integer(args.get("lib_lo", 0), 0, 0xFFFFFF, "lib_lo")
+        high = integer(args.get("lib_hi", 0), 0, 0xFFFFFF, "lib_hi")
+        emulator.request(PROFILE_START, low, high)
+        return text_result("Profiler running")
+    elif name == "profile_dump":
+        top = integer(args.get("top", 100), 1, 4096, "top")
+        data = emulator.request(PROFILE_DUMP, top)
+        cycles_hi, cycles_lo, distinct, count, nmarks, nsections = struct.unpack_from("!6I", data)
+        words = struct.unpack_from(f"!{(len(data) - 24) // 4}I", data, 24)
+        position = 0
+
+        def take(n):
+            nonlocal position
+            chunk = words[position:position + n]
+            position += n
+            return chunk
+
+        def rows(n):
+            flat = take(2 * n)
+            return [{"address": flat[i], "cycles": flat[i + 1]} for i in range(0, len(flat), 2)]
+
+        entries = rows(count)
+        marks = []
+        for _ in range(nmarks):
+            kind, value, hi, lo = take(4)
+            marks.append({"value": value, "cycles": (hi << 32) | lo})
+        sections = []
+        for _ in range(nsections):
+            value, hi, lo, section_distinct, n = take(5)
+            sections.append({
+                "value": value, "elapsed_cycles": (hi << 32) | lo,
+                "distinct_addresses": section_distinct, "entries": rows(n),
+            })
+        result = {
+            "elapsed_cycles": (cycles_hi << 32) | cycles_lo,
+            "distinct_addresses": distinct, "entries": entries,
+            "marks": marks, "sections": sections,
+        }
+        return {**text_result(json.dumps(result)), "structuredContent": result}
+    elif name == "profile_stop":
+        emulator.request(PROFILE_STOP)
+        return text_result("Profiler stopped")
     elif name == "read_screen_memory":
         data = emulator.request(SCREEN_MEMORY)
         address, width, height, stride, mode, blank = struct.unpack_from("!6I", data)
