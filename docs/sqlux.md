@@ -308,6 +308,13 @@ Selects the stereo output mode for QSound:
 QSSTEREO = 1
 ```
 
+`QICTMODULE`
+Fits a 1K RAM block at $000000 when set to 1 (default 0). Every write to the first 1K goes to this RAM, but after power up or a reset the reads still come from the ROM. A T type latch flips with any write to $3FE; while it is set the RAM is paged over the ROM for reading, so the first 1K is RAM. The reset clears the latch (the RAM keeps its data).
+
+```ini
+QICTMODULE = 1
+```
+
 `QLIONT_AY`
 Fits the QLIONT AY-3-8910 sound chip when set to 1 (default 0). It is the QSound chip emulation without ROM: the control register (selects the AY register) is at $80002A and the data register (reads and writes it) at $800028. Unless `QSFREQ` is set, the chip clock is 2500000 Hz. `QSSTEREO` applies as in QSound. It is mutually exclusive with `QSROM` (QLIONT_AY has preference, with a warning), and it is disabled with a warning if the RAM reaches $800028. Like QSound, it needs the audio to be enabled (`SOUND`).
 
