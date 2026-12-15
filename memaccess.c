@@ -14,6 +14,7 @@
 #include "ice.h"
 #include "thor.h"
 #include "zx8301.h"
+#include "qict.h"
 
 /* A word or long access to an odd address raises an address error, as on the
  * 68008. The exception is taken at the end of the instruction. */
@@ -261,6 +262,11 @@ void WriteByte(aw32 addr, aw8 d)
 {
 	addr &= ADDR_MASK;
 
+	if (qict_is_ram(addr)) {
+		qict_write_byte(addr, (uint8_t)d);
+		return;
+	}
+
 	if (qimi_is_reg(addr)) {
 		qimi_write_byte(addr, d);
 		return;
@@ -308,6 +314,12 @@ void WriteWord(aw32 addr, aw16 d)
 
 	addr &= ADDR_MASK;
 
+	if (qict_is_ram(addr)) {
+		qict_write_byte(addr, (uint8_t)(d >> 8));
+		qict_write_byte(addr + 1, (uint8_t)d);
+		return;
+	}
+
 	if (qimi_is_reg(addr) || qimi_is_reg(addr + 1) || thor_is_reg(addr) ||
 	    thor_is_reg(addr + 1)) {
 		WriteByte(addr, (uint8_t)(d >> 8));
@@ -347,6 +359,14 @@ void WriteLong(aw32 addr, aw32 d)
 	}
 
 	addr &= ADDR_MASK;
+
+	if (qict_is_ram(addr)) {
+		qict_write_byte(addr, (uint8_t)(d >> 24));
+		qict_write_byte(addr + 1, (uint8_t)(d >> 16));
+		qict_write_byte(addr + 2, (uint8_t)(d >> 8));
+		qict_write_byte(addr + 3, (uint8_t)d);
+		return;
+	}
 
 	if (qimi_is_reg(addr) || qimi_is_reg(addr + 1) ||
 	    qimi_is_reg(addr + 2) || qimi_is_reg(addr + 3) ||
