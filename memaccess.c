@@ -15,6 +15,7 @@
 #include "thor.h"
 #include "zx8301.h"
 #include "qict.h"
+#include "trump.h"
 
 /* A word or long access to an odd address raises an address error, as on the
  * 68008. The exception is taken at the end of the instruction. */
@@ -121,6 +122,13 @@ rw8 ReadByte(aw32 addr)
 {
 	addr &= ADDR_MASK;
 
+	if (trump_hit(addr)) {
+		uint8_t tv;
+
+		if (trump_read(addr, &tv))
+			return (rw8)tv;
+	}
+
 	if (qimi_is_reg(addr)) {
 		return qimi_read_byte(addr);
 	}
@@ -175,6 +183,13 @@ rw16 ReadWord(aw32 addr)
 
 	addr &= ADDR_MASK;
 
+	if (trump_hit(addr)) {
+		if (trump_is_reg(addr))
+			return ((rw16)ReadByte(addr) << 8) |
+			       (uint8_t)ReadByte(addr + 1);
+		trump_touch(addr);
+	}
+
 	if (qimi_is_reg(addr) || qimi_is_reg(addr + 1) || ice_is_reg(addr) ||
 	    ice_is_reg(addr + 1) || thor_is_reg(addr) ||
 	    thor_is_reg(addr + 1)) {
@@ -227,6 +242,13 @@ rw32 ReadLong(aw32 addr)
 
 	addr &= ADDR_MASK;
 
+	if (trump_hit(addr)) {
+		if (trump_is_reg(addr))
+			return ((rw32)ReadWord(addr) << 16) |
+			       (uint16_t)ReadWord(addr + 2);
+		trump_touch(addr);
+	}
+
 	if (is_qimsi(addr) || is_qimsi(addr + 2) || qimi_is_reg(addr) ||
 	    qimi_is_reg(addr + 1) || qimi_is_reg(addr + 2) ||
 	    qimi_is_reg(addr + 3) || ice_is_reg(addr + 2) ||
@@ -266,6 +288,8 @@ void WriteByte(aw32 addr, aw8 d)
 		qict_write_byte(addr, (uint8_t)d);
 		return;
 	}
+	if (trump_hit(addr) && trump_write(addr, (uint8_t)d))
+		return;
 
 	if (qimi_is_reg(addr)) {
 		qimi_write_byte(addr, d);
@@ -319,6 +343,14 @@ void WriteWord(aw32 addr, aw16 d)
 		qict_write_byte(addr + 1, (uint8_t)d);
 		return;
 	}
+	if (trump_hit(addr)) {
+		if (trump_is_reg(addr) || (addr - TRUMP_WIN_BASE) < 0x8000u) {
+			WriteByte(addr, (uint8_t)(d >> 8));
+			WriteByte(addr + 1, (uint8_t)d);
+			return;
+		}
+		trump_touch(addr);
+	}
 
 	if (qimi_is_reg(addr) || qimi_is_reg(addr + 1) || thor_is_reg(addr) ||
 	    thor_is_reg(addr + 1)) {
@@ -366,6 +398,14 @@ void WriteLong(aw32 addr, aw32 d)
 		qict_write_byte(addr + 2, (uint8_t)(d >> 8));
 		qict_write_byte(addr + 3, (uint8_t)d);
 		return;
+	}
+	if (trump_hit(addr)) {
+		if (trump_is_reg(addr) || (addr - TRUMP_WIN_BASE) < 0x8000u) {
+			WriteWord(addr, (uint16_t)(d >> 16));
+			WriteWord(addr + 2, (uint16_t)d);
+			return;
+		}
+		trump_touch(addr);
 	}
 
 	if (qimi_is_reg(addr) || qimi_is_reg(addr + 1) ||
