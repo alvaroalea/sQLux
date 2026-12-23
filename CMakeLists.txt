@@ -167,6 +167,7 @@ add_executable(
   qimi.c
   ice.c
   thor.c
+  qubide.c
   mdv.c
   mcs48.c
   ipc.c
