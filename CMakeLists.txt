@@ -164,9 +164,12 @@ add_executable(
   QL_sound.c
   qsound.c
   qimsi.c
+  trump.c
+  qict.c
   qimi.c
   ice.c
   thor.c
+  qubide.c
   mdv.c
   mcs48.c
   ipc.c

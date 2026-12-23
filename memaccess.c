@@ -13,7 +13,10 @@
 #include "qimi.h"
 #include "ice.h"
 #include "thor.h"
+#include "qubide.h"
 #include "zx8301.h"
+#include "qict.h"
+#include "trump.h"
 
 /* A word or long access to an odd address raises an address error, as on the
  * 68008. The exception is taken at the end of the instruction. */
@@ -120,6 +123,13 @@ rw8 ReadByte(aw32 addr)
 {
 	addr &= ADDR_MASK;
 
+	if (trump_hit(addr)) {
+		uint8_t tv;
+
+		if (trump_read(addr, &tv))
+			return (rw8)tv;
+	}
+
 	if (qimi_is_reg(addr)) {
 		return qimi_read_byte(addr);
 	}
@@ -134,6 +144,10 @@ rw8 ReadByte(aw32 addr)
 
 	if (is_qimsi(addr)) {
 		return qimsi_read_byte(addr);
+	}
+
+	if (qubide_is_reg(addr)) {
+		return (rw8)qubide_read_byte(addr);
 	}
 
 	// QSound register read hook
@@ -174,6 +188,13 @@ rw16 ReadWord(aw32 addr)
 
 	addr &= ADDR_MASK;
 
+	if (trump_hit(addr)) {
+		if (trump_is_reg(addr))
+			return ((rw16)ReadByte(addr) << 8) |
+			       (uint8_t)ReadByte(addr + 1);
+		trump_touch(addr);
+	}
+
 	if (qimi_is_reg(addr) || qimi_is_reg(addr + 1) || ice_is_reg(addr) ||
 	    ice_is_reg(addr + 1) || thor_is_reg(addr) ||
 	    thor_is_reg(addr + 1)) {
@@ -184,6 +205,12 @@ rw16 ReadWord(aw32 addr)
 	if (is_qimsi(addr)) {
 		return ((rw16)qimsi_read_byte(addr) << 8) |
 		       qimsi_read_byte(addr + 1);
+	}
+
+	if (qubide_is_reg(addr)) {
+		rw16 hi = (rw16)qubide_read_byte(addr) << 8;
+
+		return hi | qubide_read_byte(addr + 1);
 	}
 
 	// QSound register read hook
@@ -226,6 +253,13 @@ rw32 ReadLong(aw32 addr)
 
 	addr &= ADDR_MASK;
 
+	if (trump_hit(addr)) {
+		if (trump_is_reg(addr))
+			return ((rw32)ReadWord(addr) << 16) |
+			       (uint16_t)ReadWord(addr + 2);
+		trump_touch(addr);
+	}
+
 	if (is_qimsi(addr) || is_qimsi(addr + 2) || qimi_is_reg(addr) ||
 	    qimi_is_reg(addr + 1) || qimi_is_reg(addr + 2) ||
 	    qimi_is_reg(addr + 3) || ice_is_reg(addr + 2) ||
@@ -234,6 +268,12 @@ rw32 ReadLong(aw32 addr)
 	    thor_is_reg(addr + 3)) {
 		return ((rw32)ReadWord(addr) << 16) |
 		       (uint16_t)ReadWord(addr + 2);
+	}
+
+	if (qubide_is_reg(addr) || qubide_is_reg(addr + 2)) {
+		rw32 hi = (rw32)ReadWord(addr) << 16;
+
+		return hi | (uint16_t)ReadWord(addr + 2);
 	}
 
 	if (is_qsound(addr) || is_qliont_ay(addr)) {
@@ -272,6 +312,13 @@ void WriteByte(aw32 addr, aw8 d)
 	}
 #endif
 
+	if (qict_is_ram(addr)) {
+		qict_write_byte(addr, (uint8_t)d);
+		return;
+	}
+	if (trump_hit(addr) && trump_write(addr, (uint8_t)d))
+		return;
+
 	if (qimi_is_reg(addr)) {
 		qimi_write_byte(addr, d);
 		return;
@@ -279,6 +326,11 @@ void WriteByte(aw32 addr, aw8 d)
 
 	if (thor_is_reg(addr)) {
 		thor_write_byte(addr, d);
+		return;
+	}
+
+	if (qubide_is_reg(addr)) {
+		qubide_write_byte(addr, (uint8_t)d);
 		return;
 	}
 
@@ -319,10 +371,30 @@ void WriteWord(aw32 addr, aw16 d)
 
 	addr &= ADDR_MASK;
 
+	if (qict_is_ram(addr)) {
+		qict_write_byte(addr, (uint8_t)(d >> 8));
+		qict_write_byte(addr + 1, (uint8_t)d);
+		return;
+	}
+	if (trump_hit(addr)) {
+		if (trump_is_reg(addr) || (addr - TRUMP_WIN_BASE) < 0x8000u) {
+			WriteByte(addr, (uint8_t)(d >> 8));
+			WriteByte(addr + 1, (uint8_t)d);
+			return;
+		}
+		trump_touch(addr);
+	}
+
 	if (qimi_is_reg(addr) || qimi_is_reg(addr + 1) || thor_is_reg(addr) ||
 	    thor_is_reg(addr + 1)) {
 		WriteByte(addr, (uint8_t)(d >> 8));
 		WriteByte(addr + 1, (uint8_t)d);
+		return;
+	}
+
+	if (qubide_is_reg(addr)) {
+		qubide_write_byte(addr, (uint8_t)(d >> 8));
+		qubide_write_byte(addr + 1, (uint8_t)d);
 		return;
 	}
 
@@ -359,10 +431,32 @@ void WriteLong(aw32 addr, aw32 d)
 
 	addr &= ADDR_MASK;
 
+	if (qict_is_ram(addr)) {
+		qict_write_byte(addr, (uint8_t)(d >> 24));
+		qict_write_byte(addr + 1, (uint8_t)(d >> 16));
+		qict_write_byte(addr + 2, (uint8_t)(d >> 8));
+		qict_write_byte(addr + 3, (uint8_t)d);
+		return;
+	}
+	if (trump_hit(addr)) {
+		if (trump_is_reg(addr) || (addr - TRUMP_WIN_BASE) < 0x8000u) {
+			WriteWord(addr, (uint16_t)(d >> 16));
+			WriteWord(addr + 2, (uint16_t)d);
+			return;
+		}
+		trump_touch(addr);
+	}
+
 	if (qimi_is_reg(addr) || qimi_is_reg(addr + 1) ||
 	    qimi_is_reg(addr + 2) || qimi_is_reg(addr + 3) ||
 	    thor_is_reg(addr) || thor_is_reg(addr + 1) ||
 	    thor_is_reg(addr + 2) || thor_is_reg(addr + 3)) {
+		WriteWord(addr, (uint16_t)(d >> 16));
+		WriteWord(addr + 2, (uint16_t)d);
+		return;
+	}
+
+	if (qubide_is_reg(addr) || qubide_is_reg(addr + 2)) {
 		WriteWord(addr, (uint16_t)(d >> 16));
 		WriteWord(addr + 2, (uint16_t)d);
 		return;

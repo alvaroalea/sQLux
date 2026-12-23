@@ -34,10 +34,14 @@
 #include "qimi.h"
 #include "ice.h"
 #include "thor.h"
+#include "trump.h"
+#include "qubide.h"
+#include "emudisk.h"
 
 // TODO: fixup iexl_general.h to not break stuff
 void InitialSetup(void);
 extern int qsound_mapped; /* memaccess.c */
+#include "qict.h"
 extern int qliont_ay_mapped; /* memaccess.c */
 extern uint32_t qsound_base; /* memaccess.c */
 extern uint32_t mem_limit; /* memaccess.c */
@@ -84,6 +88,26 @@ static void emulatorStartCPU(void)
 	}
 }
 
+/* The ROM of the QubIDE owns every WINn: it gives them to the partitions of
+ * its disks. The host driver must not answer for any of them. */
+static void qubideTakeDrives(void)
+{
+	int i, k;
+
+	for (i = 0; i < MAXDEV; i++) {
+		if (!qdevs[i].qname || strcasecmp(qdevs[i].qname, "WIN"))
+			continue;
+		for (k = 0; k < 8; k++) {
+			if (!qdevs[i].Present[k])
+				continue;
+			fprintf(stderr,
+				"SQLUX WARNING: the QubIDE takes all the WIN drives, DEVICE = WIN%d ignored\n",
+				k + 1);
+			qdevs[i].Present[k] = 0;
+		}
+	}
+}
+
 int emulatorLoadRom(const char *romDir, const char *romName, uint32_t addr,
 		    size_t size)
 {
@@ -123,6 +147,30 @@ int emulatorLoadRom(const char *romDir, const char *romName, uint32_t addr,
 	sdsfree(romPath);
 
 	return ret;
+}
+
+/* The drives of the Trump Card are the FLP1-FLP3 devices that are disk
+ * images (qdos-native). The host driver must not see them, nor the other
+ * FLPn: the ROM of the card would answer for them (with a medium check). */
+static void trumpAttachDrives(void)
+{
+	int i, k;
+
+	for (i = 0; i < MAXDEV; i++) {
+		if (!qdevs[i].qname || strcasecmp(qdevs[i].qname, "FLP"))
+			continue;
+		for (k = 0; k < 8; k++) {
+			if (!qdevs[i].Present[k])
+				continue;
+			if (qdevs[i].Where[k] == 1 && k < 3)
+				trump_attach(k + 1, qdevs[i].mountPoints[k]);
+			else
+				fprintf(stderr,
+					"SQLUX WARNING: TRUMPROM ignores FLP%d (only FLP1-FLP3 with qdos-native are drives of the card)\n",
+					k + 1);
+			qdevs[i].Present[k] = 0;
+		}
+	}
 }
 
 void emulatorInit()
@@ -175,6 +223,7 @@ void emulatorInit()
 	const char *iorom1 = emulatorOptionString("iorom1");
 	const char *iorom2 = emulatorOptionString("iorom2");
 	const char *qsrom = emulatorOptionString("qsrom");
+	const char *trumprom = emulatorOptionString("trumprom");
 
 	ret = emulatorLoadRom(romdir, sysrom, QL_ROM_BASE, QL_ROM_SIZE);
 	if (ret < 0) {
@@ -204,6 +253,16 @@ void emulatorInit()
 			fprintf(stderr, "Error Loading romim %s\n", romim);
 			exit(ret);
 		}
+	}
+
+	if (qubide_init())
+		exit(1);
+	if (qubide_mapped) {
+		qubideTakeDrives();
+		if (qimsi_mapped || !(strlen(romport) || strlen(romim)))
+			fprintf(stderr,
+				"SQLUX WARNING: the QubIDE needs its ROM in ROMPORT\n");
+		printf(">>> [QUBIDE] IDE disk registers at $FF00-$FFFF\n");
 	}
 
 	if (!strcasecmp(mouse, "ICE")) {
@@ -288,6 +347,22 @@ void emulatorInit()
 		}
 	}
 
+	if (strlen(trumprom)) {
+		if (strlen(iorom1) || strlen(iorom2))
+			fprintf(stderr,
+				"SQLUX WARNING: TRUMPROM takes $10000-$17FFF, IOROM1 and IOROM2 are replaced\n");
+		ret = emulatorLoadRom(romdir, trumprom, TRUMP_ROM_BASE,
+				      TRUMP_ROM_SIZE);
+		if (ret < 0) {
+			fprintf(stderr, "Error Loading trumprom %s\n",
+				trumprom);
+			exit(ret);
+		}
+		trump_init();
+		trumpAttachDrives();
+		printf(">>> [TRUMPROM] Trump Card: ROM at $10000 (and $C0000 until used), WD1772 at $1C000, drive control at $1E000\n");
+	}
+
 	/* keep the ROMs as loaded, for emulatorReset() */
 	rom_image = malloc(ROM_IMAGE_SIZE);
 	if (rom_image)
@@ -309,6 +384,10 @@ void emulatorInit()
 	// RAM it goes in the first free 16K block between RTOP and mem_limit
 	// (the reserved area above the RAM), and the card is disabled if there
 	// is none.
+	if (emulatorOptionInt("qictmodule")) {
+		qict_init();
+		printf(">>> [QICTMODULE] 1K RAM at $000000, latch at $3FE\n");
+	}
 	if (emulatorOptionInt("qliont_ay")) {
 		// Same chip as QSound, without ROM, at $80002A/$800028
 		if (RTOP > QLIONT_AY_BASE) {
@@ -459,6 +538,9 @@ void emulatorReset(void)
 		memcpy(memBase, rom_image, ROM_IMAGE_SIZE);
 	if (qsrom_image)
 		memcpy((char *)memBase + qsound_base, qsrom_image, QSROM_SIZE);
+	/* the ROM is back in memBase; the 1K RAM keeps its data */
+	if (qict_mapped)
+		qict_reset();
 	LoadMainRom();
 
 	/* btrap3() replaces itself once the F1/F2 question is answered */
@@ -474,10 +556,14 @@ void emulatorReset(void)
 	/* the latches of the QIMI and the PIA of the THOR mouse are cleared
 	 * by the reset line: no step or interrupt pending until the driver
 	 * enables them again */
+	if (trump_mapped)
+		trump_reset();
 	if (qimi_mapped)
 		qimi_init();
 	if (thor_mapped)
 		thor_init();
+	if (qubide_mapped)
+		qubide_reset();
 	if (qsound_mapped || qliont_ay_mapped)
 		qsound_reset();
 	if (!ipc_lle_active())

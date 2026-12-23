@@ -308,6 +308,32 @@ Selects the stereo output mode for QSound:
 QSSTEREO = 1
 ```
 
+`QICTMODULE`
+Fits a 1K RAM block at $000000 when set to 1 (default 0). Every write to the first 1K goes to this RAM, but after power up or a reset the reads still come from the ROM. A T type latch flips with any write to $3FE; while it is set the RAM is paged over the ROM for reading, so the first 1K is RAM. The reset clears the latch (the RAM keeps its data).
+
+```ini
+QICTMODULE = 1
+```
+
+`TRUMPROM`
+Fits the Miracle Systems Trump Card disk interface, with the ROM that is named (the 32K `tc219.rom`, V2.19, that has Toolkit II inside), searched in `ROMDIR`. The ROM runs on the emulated 68008 and drives the same hardware as the real card, following the schematic of the Trump Card v2:
+
+* the ROM is at `$10000-$17FFF`, and also at `$C0000-$C7FFF` until the first access to the first one, as the JS ROMs only look for expansions there. The two latches of the card are emulated: after a reset the first access to the ROM port (`$C000-$FFFF`) pages the ROM in at `$C0000`, and the first access to `$10000` pages it out again and locks it until the next reset. This works with Minerva and with the JS ROMs, with any combination of `FAST_STARTUP` and `SKIP_BOOT` (the ROM of the card starts before the F1/F2 screen, and the RAM test is over before the ROM scan).
+* a WD1772 floppy controller at `$1C000` (status/command, track, sector and data in the first four bytes, repeated in the 8K) and the drive control latches at `$1E000` (write only: D0 = DS1, D1 = DS0, D2 = motor on, D3 = head, D4 = DS3, D5 = DS2). The index pulse, the position of every sector in the turn, the spin-up, the step rates and the motor timeout are emulated, in 68008 cycles, so a floppy takes the time it takes on the real thing at `SPEED = 1`. Read Sector, Write Sector, Read Address and Write Track (the format) are implemented; Read Track is not.
+* the drives are the `DEVICE = FLP1`, `FLP2` and `FLP3` that are disk images (`qdos-native`, see `DEVICE`); they are the units 1, 2 and 3 of the card (DS0, DS1 and DS3). Any other `FLPn`, and the ones above 3, are ignored with a warning (the ROM of the card would answer for them, with a medium check, before the host driver). Only double density, 9 sectors per track images (`QL5A`, the same raw image files as the host driver, that can still be used without the card) are supported; a missing file is created empty, a blank disk that the card can `FORMAT`. A read only file is a write protected disk. The images are read and written sector by sector when the ROM asks, so they can be exchanged from outside while the drive is stopped.
+
+The ROM of the card only starts if the RAM is more than 256K (it does not on a 128K + 128K QL), so set `RAMTOP` to at least 384.
+
+As on the real card, if there is a disk in unit 1 when the QL starts, the ROM takes the name `MDV1_` for it (to boot from it); use `FLP_USE flp` to have `FLP1_`. The card is reset with the QL.
+
+```
+TRUMPROM = tc219.rom
+RAMTOP = 768
+DEVICE = FLP1,disks/boot.img,qdos-native
+```
+
+`TRUMP_TRACE=1` in the environment prints the accesses to the card (2 also the jumps into its ROM, 3 also the polling of the status register), for debugging.
+
 `QLIONT_AY`
 Fits the QLIONT AY-3-8910 sound chip when set to 1 (default 0). It is the QSound chip emulation without ROM: the control register (selects the AY register) is at $80002A and the data register (reads and writes it) at $800028. Unless `QSFREQ` is set, the chip clock is 2500000 Hz. `QSSTEREO` applies as in QSound. It is mutually exclusive with `QSROM` (QLIONT_AY has preference, with a warning), and it is disabled with a warning if the RAM reaches $800028. Like QSound, it needs the audio to be enabled (`SOUND`).
 
@@ -383,6 +409,22 @@ assumed.
 applicable only to non-`qdos-fs`. Filenames are not case sensitive and (sub)directory creation mimics SMSQ behaviour.
 Dots in filenames/directory names are converted to underscores "\_" on load and directory listing (but the converse is
 not true). Be careful not to mix files with the same names on qdos side ie test.c and test_c in same directory.
+
+`qubide`
+
+Only for the names `IDE1` to `IDE32`: `UNIX_pathname` is the raw image of a hard disk connected to a QubIDE interface, that is emulated at hardware level when there is at least one of them. The driver is the ROM of the card, that has to be loaded with `ROMPORT`; it runs on the emulated 68008 and drives the registers of the disks. Tested with the QubIDE ROM V1.56 and with QubATA V3.11 (`driver_S_ROM`).
+
+```
+ROMPORT = qubide.rom
+DEVICE = IDE1,disks/first.img,qubide
+DEVICE = IDE2,disks/second.img,qubide
+```
+
+The number is the one that `WIN_DRIVE` uses for the disk. There are up to 16 pairs of master and slave, as with a drive expander: the odd numbers are the masters and the even ones their slaves, so `IDE1` and `IDE2` are the first pair, with its registers at `$FF00-$FF0F`, `IDE3` and `IDE4` the second one at `$FF10-$FF1F`, up to `$FFFF`. The ROM does not look for a slave without its master, and it needs `IDE1`.
+
+The disks are not QDOS devices: the ROM owns all the `WINn` drives and gives them to the partitions, so every `DEVICE = WINn` is ignored, with a warning. The first partition of `IDE1` is `WIN1_`, and `WIN_DRIVE n,disk,partition` links any other. The ROM V1.56 detects the 32 disks, but its `WIN_DRIVE` only takes the disks 1 to 16; QubATA takes all of them. As on the real card, the ROM takes the name `MDV` for its drives when it can boot from them; use `WIN_USE win` to have `WINn_` again.
+
+The image is the raw contents of the disk, sector by sector, like the one that `dd` takes from a real hard disk or CompactFlash card, or the ones that `qxltool -q -w` makes. As in those, the two bytes of each word are swapped (it starts with `LQ1W`); an image that starts with `QLW1` is used in that order. The geometry comes from the header of the first partition (QLW1) if there is one; any other image is seen as a disk of 16 heads and 63 sectors per track. The disks are addressed by cylinder, head and sector or by LBA, as the ROM wants. To make a new disk, create an empty file (`truncate -s 32M disks/ide.img`); then use `FORMAT win1_name` with the QubIDE ROM (it only formats `IDE1`, so connect a new disk there first), or `WIN_FORMAT 1`, `WIN_DISK INIT,1`, `WIN_DISK CREATE,1,1,size`, `WIN_DRIVE 1,1,1` and `FORMAT win1_name` with QubATA. A read only file is a disk that can not be written. The commands take no time. `MOUSE = QIMSI` can not be used with the card, as it takes the ROM port. `QUBIDE_TRACE=1` in the environment prints the IDE commands.
 
 `BDI1`
 file that is exposed by the BDI interface, this is normally the file from an old style QL-SD device.

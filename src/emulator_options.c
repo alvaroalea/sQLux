@@ -9,6 +9,7 @@
 #include "args.h"
 #include "emudisk.h"
 #include "ini.h"
+#include "qubide.h"
 #include "sds.h"
 #include "unixstuff.h"
 #include "version.h"
@@ -95,6 +96,12 @@ struct emuOpts emuOptions[] = {
 	{ "qliont_ay", "",
 	  "QLIONT AY-3-8910 sound chip (1 = on, 0 = off): QSound without ROM, control register at $80002A and data at $800028, 2.5 MHz clock. Replaces QSROM",
 	  EMU_OPT_INT, 0, NULL },
+	{ "qictmodule", "",
+	  "1 = 1K of RAM at $000000 that sees every write; a write to $3FE flips a latch that pages it over the ROM for reading (cleared by reset)",
+	  EMU_OPT_INT, 0, NULL },
+	{ "trumprom", "",
+	  "Trump Card disk interface with this 32K ROM (tc219.rom): ROM at 0x10000 and, until the first access to it, at 0xC0000, WD1772 at 0x1C000 and drive control at 0x1E000. DEVICE = FLP1..FLP3 with qdos-native are its drives; any other FLPn is ignored",
+	  EMU_OPT_CHAR, 0, NULL },
 	{ "mdv1", "", "MDV1 cartridge image file (.mdv)", EMU_OPT_CHAR, 0,
 	  NULL },
 	{ "mdv2", "", "MDV2 cartridge image file (.mdv)", EMU_OPT_CHAR, 0,
@@ -209,6 +216,42 @@ static bool isDirectory(const sds fileString)
 	return S_ISDIR(statBuf.st_mode);
 }
 
+/* DEVICE = IDEn,file,qubide: a disk of the QubIDE, which is not a QDOS device.
+ * Returns false if it is not one of them */
+static bool qubideDevice(sds *device, int count)
+{
+	bool flag = false;
+	char *end;
+	long n;
+	int i;
+
+	for (i = 2; i < count; i++) {
+		if (strstr(device[i], "qubide"))
+			flag = true;
+	}
+	if (!flag)
+		return false;
+
+	n = strncasecmp(device[0], "IDE", 3) ? 0 :
+					       strtol(device[0] + 3, &end, 10);
+	if (n < 1 || n > QUBIDE_DISKS || *end) {
+		fprintf(stderr,
+			"SQLUX WARNING: DEVICE = %s ignored, the disks of the QubIDE are IDE1-IDE%d\n",
+			device[0], QUBIDE_DISKS);
+		return true;
+	}
+
+	if (device[1][0] == '~') {
+		sds path = sdscatprintf(sdsempty(), "%s/%s", homedir,
+					device[1] + 1);
+		qubide_set_image((int)n, path);
+		sdsfree(path);
+	} else {
+		qubide_set_image((int)n, device[1]);
+	}
+	return true;
+}
+
 void deviceInstall(sds *device, int count)
 {
 	/*DIR *dirp;*/
@@ -221,6 +264,9 @@ void deviceInstall(sds *device, int count)
 	int err;
 
 	struct stat sbuf;
+
+	if (qubideDevice(device, count))
+		return;
 
 	if (isdigit(device[0][sdslen(device[0]) - 1])) {
 		ndev = device[0][sdslen(device[0]) - 1] - '0';
