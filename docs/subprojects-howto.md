@@ -10,7 +10,7 @@ The work is split in two topic branches, both started from `master`:
 And two more are made from them:
 
 - `devel`: the sum of `goldcard` and `expansions`.
-- `mcp-bridge`: `devel` plus the MCP server, the profiler and the hooks for automated tests (`SQLUX_PROF`, `SQLUX_KEYS`...).
+- `mcp-bridge`: `devel` plus the MCP server and its profiler, for automated tests.
 
 `devel` is an integration branch: it only receives merges of the two topic
 branches. The topic branches are the source of truth, and nothing is edited
@@ -127,7 +127,7 @@ El trabajo está dividido en dos ramas temáticas, ambas creadas desde `master`:
 Y otras dos se hacen a partir de ellas:
 
 - `devel`: la suma de `goldcard` y `expansions`.
-- `mcp-bridge`: `devel` más el servidor MCP, el perfilador y los ganchos para pruebas automáticas (`SQLUX_PROF`, `SQLUX_KEYS`...).
+- `mcp-bridge`: `devel` más el servidor MCP y su perfilador, para pruebas automáticas.
 
 `devel` es una rama de integración: solo recibe merges de las dos ramas
 temáticas. Las ramas temáticas son la fuente de verdad y en `devel` no se
