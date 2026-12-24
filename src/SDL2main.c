@@ -16,6 +16,7 @@
 
 #ifdef SQLUX_MCP_BRIDGE
 #include "mcp_bridge.h"
+#include "test_hooks.h"
 #endif
 
 #if __EMSCRIPTEN__
@@ -131,6 +132,7 @@ int main(int argc, char *argv[])
 
 #ifdef SQLUX_MCP_BRIDGE
 	mcp_bridge_open();
+	test_hooks_open();
 #endif
 
 	// set the homedir for the OS first

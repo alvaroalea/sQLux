@@ -126,7 +126,8 @@ TOOLS = [
         "bytes to ROM addresses 4 to 11, which a real QL ignores: address 4 records "
         "a mark (value and cycles since profile_start, returned in marks), address 5 "
         "closes a section (the 32 busiest addresses are saved with the written value "
-        "in sections, and the counters restart).",
+        "in sections, and the counters restart), addresses 8 to 11 give the address "
+        "where the program is loaded, high byte first (returned in base, 0 = none).",
         {"top": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 100}},
     ),
     tool(
@@ -300,8 +301,8 @@ def call_tool(emulator, name, args):
     elif name == "profile_dump":
         top = integer(args.get("top", 100), 1, 4096, "top")
         data = emulator.request(PROFILE_DUMP, top)
-        cycles_hi, cycles_lo, distinct, count, nmarks, nsections = struct.unpack_from("!6I", data)
-        words = struct.unpack_from(f"!{(len(data) - 24) // 4}I", data, 24)
+        cycles_hi, cycles_lo, distinct, count, nmarks, nsections, base = struct.unpack_from("!7I", data)
+        words = struct.unpack_from(f"!{(len(data) - 28) // 4}I", data, 28)
         position = 0
 
         def take(n):
@@ -329,7 +330,7 @@ def call_tool(emulator, name, args):
         result = {
             "elapsed_cycles": (cycles_hi << 32) | cycles_lo,
             "distinct_addresses": distinct, "entries": entries,
-            "marks": marks, "sections": sections,
+            "marks": marks, "sections": sections, "base": base,
         }
         return {**text_result(json.dumps(result)), "structuredContent": result}
     elif name == "profile_stop":

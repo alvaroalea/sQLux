@@ -46,8 +46,21 @@ regular SDL renderer with shaders disabled.
 | `mouse_move` | Move the emulated mouse (`--mouse QIMSI`, `QIMI`, `ICE` or `THOR`) by `dx`, `dy` (−1000 to 1000), like a host mouse. Fails if no mouse is mapped. |
 | `mouse_buttons` | Hold the given `buttons` (`left`, `right`, `middle`) until the next call; an empty list releases all. The QIMI has no middle button. |
 | `profile_start` | Start counting 68008 cycles per instruction address, or reset the counters. Optional `lib_lo`/`lib_hi` charge the cycles spent in that address range (a C library, for example) to its caller. |
-| `profile_dump` | Return the `top` (default 100) busiest addresses with their cycles, the elapsed cycles and the number of distinct addresses, then clear the counters. While the profiler runs, byte writes by the guest to ROM addresses 4–11 (ignored by a real QL) talk to it: address 4 records a mark with the written value, address 5 closes a section (its 32 busiest addresses are kept with the value and the counters restart); both come back in `marks` and `sections`. |
+| `profile_dump` | Return the `top` (default 100) busiest addresses with their cycles, the elapsed cycles and the number of distinct addresses, then clear the counters. While the profiler runs, byte writes by the guest to ROM addresses 4–11 (ignored by a real QL) talk to it: address 4 records a mark with the written value, address 5 closes a section (its 32 busiest addresses are kept with the value and the counters restart); both come back in `marks` and `sections`. Addresses 8–11 give the address where the program is loaded, high byte first, returned in `base`. |
 | `profile_stop` | Stop the profiler and free its counters. |
+
+### Tests from scripts, without MCP
+
+The same functions can be used from a shell script, with environment variables
+and signals. They are off if the variables are not set:
+
+| Variable | Function |
+| --- | --- |
+| `SQLUX_PROF=file` | Cycle profile per address, driven by the program with byte writes to the ROM: to 4 for `MARK value cycles`, to 5 for `DUMP value base cycles` with a line `address cycles` for each address and a final `END`, and to 8–11 for the address where it is loaded. The lines are appended to the file. |
+| `SQLUX_PROF_LIB="lo hi"` | With `SQLUX_PROF`: the cycles in this range, from the address of the program, are charged to its caller. |
+| `SQLUX_DUMP=file` | The signal `USR1` writes the screen memory of the QL to the file. `SQLUX_DUMPBASE` sets another start address. |
+| `SQLUX_KEYS=file` | The signal `USR2` plays the lines `d code` (press) and `u code` (release) of the file, with QL key codes, and empties it. |
+| `SQLUX_MOUSE="ms:dx,dy,buttons;..."` | Moves the emulated mouse at those milliseconds from the start. Buttons: 1 left, 2 right, 4 middle. |
 
 <a id="releases-anchor"></a>
 # Releases

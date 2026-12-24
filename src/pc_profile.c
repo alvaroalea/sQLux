@@ -1,6 +1,7 @@
 /* Per-address cycle profiler. Only the emulation thread touches it. */
 #include "pc_profile.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -32,12 +33,15 @@ static uint64_t session_start, interval_start;
 static struct mark marks[MAX_MARKS];
 static struct section sections[MAX_SECTIONS];
 static uint32_t nmarks, nsections;
+static uint32_t base; /* of the program, from the guest */
+static const char *file_path; /* SQLUX_PROF */
+static long file_lib_lo, file_lib_hi;
+static int file_started;
 
 static void clear_counters(void)
 {
 	memset(pc_profile_counts, 0, PC_PROFILE_SLOTS * sizeof(uint32_t));
 	interval_start = ql_cycles;
-	last_pc = 0;
 }
 
 int pc_profile_start(uint32_t lo, uint32_t hi)
@@ -50,9 +54,42 @@ int pc_profile_start(uint32_t lo, uint32_t hi)
 	lib_lo = lo;
 	lib_hi = hi;
 	nmarks = nsections = 0;
+	base = last_pc = 0;
 	session_start = ql_cycles;
 	clear_counters();
 	return 1;
+}
+
+int pc_profile_to_file(const char *path, long lo, long hi)
+{
+	if (!pc_profile_start(0, 0))
+		return 0;
+	file_path = path;
+	file_lib_lo = lo;
+	file_lib_hi = hi;
+	return 1;
+}
+
+static void write_file(uint32_t addr, uint8_t value)
+{
+	FILE *f = fopen(file_path, "a");
+	uint32_t i;
+
+	if (!f)
+		return;
+	if (addr == 4) {
+		fprintf(f, "MARK %d %llu\n", value,
+			(unsigned long long)ql_cycles);
+	} else {
+		fprintf(f, "DUMP %d %u %llu\n", value, base,
+			(unsigned long long)(ql_cycles - interval_start));
+		for (i = 0; i < PC_PROFILE_SLOTS; i++)
+			if (pc_profile_counts[i])
+				fprintf(f, "%u %u\n", i * 2,
+					pc_profile_counts[i]);
+		fprintf(f, "END\n");
+	}
+	fclose(f);
 }
 
 void pc_profile_stop(void)
@@ -106,6 +143,24 @@ static int top_rows(uint32_t top, struct row *rows, uint32_t *distinct,
 
 void pc_profile_guest_write(uint32_t addr, uint8_t value)
 {
+	if (file_path && !file_started) {
+		file_started = 1;
+		clear_counters();
+	}
+	if (addr >= 8) {
+		base = (base << 8) | value;
+		if (addr == 11 && file_lib_hi) {
+			lib_lo = base + file_lib_lo;
+			lib_hi = base + file_lib_hi;
+		}
+		return;
+	}
+	if (file_path && (addr == 4 || addr == 5)) {
+		write_file(addr, value);
+		if (addr == 5)
+			clear_counters();
+		return;
+	}
 	if (addr == 4 && nmarks < MAX_MARKS) {
 		marks[nmarks++] = (struct mark){ 4, value, ql_cycles - session_start };
 	} else if (addr == 5 && nsections < MAX_SECTIONS) {
@@ -133,7 +188,7 @@ uint8_t *pc_profile_dump(uint32_t top, uint32_t *size)
 	struct row *rows = malloc((top ? top : 1) * sizeof(*rows));
 	uint32_t distinct, count, i, j;
 	uint64_t elapsed = ql_cycles - interval_start;
-	size_t total = 24 + (size_t)nmarks * 16;
+	size_t total = 28 + (size_t)nmarks * 16;
 	uint8_t *out, *p;
 
 	if (!rows || !top_rows(top, rows, &distinct, &count)) {
@@ -154,6 +209,7 @@ uint8_t *pc_profile_dump(uint32_t top, uint32_t *size)
 	p = put_word(p, count);
 	p = put_word(p, nmarks);
 	p = put_word(p, nsections);
+	p = put_word(p, base);
 	for (i = 0; i < count; i++) {
 		p = put_word(p, rows[i].address);
 		p = put_word(p, rows[i].cycles);
