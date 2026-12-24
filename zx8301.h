@@ -21,8 +21,30 @@ extern "C" {
 #define ZX_RAM_BASE          0x20000
 #define ZX_RAM_SIZE          0x20000
 
-/* Contention active in the current frame (check before calling the hooks) */
+/* Bytes of the internal RAM, from ZX_RAM_BASE, on the 8 bit bus of the QL:
+ * all of them (128K) with the 68008, the first 64K with a 68000 or 68020 (the
+ * rest of the RAM and the ROM are on the wide bus of the CPU) */
+#define ZX_SLOW_RAM_FAST_CPU 0x10000
+
+/* Timing hooks active in the current frame (check before calling them) */
 extern int zx_contention;
+/* Size of the RAM region that the hooks take care of (see above) */
+extern uint32_t zx_ram_span;
+
+/*
+ * CPU model: 68008 (the original QL, default), 68000 (16 bit bus, 16 MHz) or
+ * 68020 (32 bit bus, 25 MHz). Call before zx8301_init().
+ *  - 68008: contention of the ZX8301 on every access to the 128K of RAM.
+ *  - 68000/68020: only writes to the first 64K of RAM wait for the ZX8301
+ *    (if contention is enabled). Those 64K, and the I/O area, are on the 8 bit
+ *    bus of the QL, so their accesses cost one 4 cycle access per byte; the
+ *    rest of the RAM and the ROM have no contention and use the wide bus.
+ * The clock is a multiple of the SPEED option, see zx8301_cpu_mult().
+ */
+void     zx8301_set_cpu(int cpu);
+/* Clock of the CPU in units of the 7.5 MHz of a QL (1, 2 or 8), by which
+ * SPEED is multiplied: SPEED = 2 with a 68020 is a 50 MHz CPU */
+unsigned zx8301_cpu_mult(void);
 
 /* ntsc: 0 = PAL (50 Hz, 312 lines), 1 = NTSC (60 Hz, 262 lines)
  * vsync_lines: lines from the frame interrupt to the first visible line
@@ -56,10 +78,12 @@ void     zx8301_frame(uint64_t now, int speed);
 void     zx8301_insn(uint64_t t0, uint32_t pc_addr, unsigned prog_words);
 /* Data access of 'bytes' bytes to the internal RAM */
 void     zx8301_ram(unsigned bytes, int is_write);
+/* Access of 'bytes' bytes to the peripheral registers */
+void     zx8301_io(unsigned bytes, int is_write);
 
 static inline int zx8301_is_ram(uint32_t addr)
 {
-	return (uint32_t)(addr - ZX_RAM_BASE) < ZX_RAM_SIZE;
+	return (uint32_t)(addr - ZX_RAM_BASE) < zx_ram_span;
 }
 
 #ifdef __cplusplus
