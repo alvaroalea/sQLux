@@ -1,7 +1,6 @@
 /* Per-address cycle profiler. Only the emulation thread touches it. */
 #include "pc_profile.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -9,7 +8,6 @@ extern uint64_t ql_cycles; /* iexl_general.c */
 
 #define MAX_MARKS 4096
 #define MAX_SECTIONS 64
-#define SECTION_ROWS 32
 
 struct mark {
 	uint8_t kind, value;
@@ -24,7 +22,7 @@ struct section {
 	uint8_t value;
 	uint64_t elapsed;
 	uint32_t distinct, rows;
-	struct row top[SECTION_ROWS];
+	struct row *top; /* all of them, by cycles */
 };
 
 uint32_t *pc_profile_counts;
@@ -33,10 +31,8 @@ static uint64_t session_start, interval_start;
 static struct mark marks[MAX_MARKS];
 static struct section sections[MAX_SECTIONS];
 static uint32_t nmarks, nsections;
-static uint32_t base; /* of the program, from the guest */
-static const char *file_path; /* SQLUX_PROF */
-static long file_lib_lo, file_lib_hi;
-static int file_started;
+static uint32_t base, next_base; /* of the program, from the guest */
+static int32_t rel_lo, rel_hi; /* library, from base */
 
 static void clear_counters(void)
 {
@@ -44,56 +40,34 @@ static void clear_counters(void)
 	interval_start = ql_cycles;
 }
 
-int pc_profile_start(uint32_t lo, uint32_t hi)
+static void clear_sections(void)
+{
+	while (nsections)
+		free(sections[--nsections].top);
+	nmarks = 0;
+}
+
+int pc_profile_start(int32_t lo, int32_t hi, int relative)
 {
 	if (!pc_profile_counts &&
 	    !(pc_profile_counts = calloc(PC_PROFILE_SLOTS, sizeof(uint32_t))))
 		return 0;
 	/* Cycles spent in [lo, hi) are charged to the last address outside it,
 	 * that is, to the caller of the library. */
-	lib_lo = lo;
-	lib_hi = hi;
-	nmarks = nsections = 0;
+	lib_lo = relative ? 0 : lo;
+	lib_hi = relative ? 0 : hi;
+	rel_lo = relative ? lo : 0;
+	rel_hi = relative ? hi : 0;
+	clear_sections();
 	base = last_pc = 0;
 	session_start = ql_cycles;
 	clear_counters();
 	return 1;
 }
 
-int pc_profile_to_file(const char *path, long lo, long hi)
-{
-	if (!pc_profile_start(0, 0))
-		return 0;
-	file_path = path;
-	file_lib_lo = lo;
-	file_lib_hi = hi;
-	return 1;
-}
-
-static void write_file(uint32_t addr, uint8_t value)
-{
-	FILE *f = fopen(file_path, "a");
-	uint32_t i;
-
-	if (!f)
-		return;
-	if (addr == 4) {
-		fprintf(f, "MARK %d %llu\n", value,
-			(unsigned long long)ql_cycles);
-	} else {
-		fprintf(f, "DUMP %d %u %llu\n", value, base,
-			(unsigned long long)(ql_cycles - interval_start));
-		for (i = 0; i < PC_PROFILE_SLOTS; i++)
-			if (pc_profile_counts[i])
-				fprintf(f, "%u %u\n", i * 2,
-					pc_profile_counts[i]);
-		fprintf(f, "END\n");
-	}
-	fclose(f);
-}
-
 void pc_profile_stop(void)
 {
+	clear_sections();
 	free(pc_profile_counts);
 	pc_profile_counts = NULL;
 }
@@ -116,56 +90,55 @@ static int by_cycles(const void *a, const void *b)
 	return (x < y) - (x > y);
 }
 
-/* The busiest addresses, in the caller's array of at least `top` rows. */
-static int top_rows(uint32_t top, struct row *rows, uint32_t *distinct,
-		    uint32_t *count)
+/* All the addresses with cycles, the busiest first; NULL = no memory */
+static struct row *all_rows(uint32_t *distinct)
 {
 	uint32_t i, used = 0;
 	uint32_t *slots;
+	struct row *rows;
 
 	for (i = 0; i < PC_PROFILE_SLOTS; i++)
 		used += pc_profile_counts[i] != 0;
-	if (!(slots = malloc((used ? used : 1) * sizeof(*slots))))
-		return 0;
+	slots = malloc((used ? used : 1) * sizeof(*slots));
+	rows = malloc((used ? used : 1) * sizeof(*rows));
+	if (!slots || !rows) {
+		free(slots);
+		free(rows);
+		return NULL;
+	}
 	for (i = 0, used = 0; i < PC_PROFILE_SLOTS; i++)
 		if (pc_profile_counts[i])
 			slots[used++] = i;
 	qsort(slots, used, sizeof(*slots), by_cycles);
-	*distinct = used;
-	*count = top < used ? top : used;
-	for (i = 0; i < *count; i++) {
+	for (i = 0; i < used; i++) {
 		rows[i].address = slots[i] * 2;
 		rows[i].cycles = pc_profile_counts[slots[i]];
 	}
 	free(slots);
-	return 1;
+	*distinct = used;
+	return rows;
 }
 
 void pc_profile_guest_write(uint32_t addr, uint8_t value)
 {
-	if (file_path && !file_started) {
-		file_started = 1;
-		clear_counters();
-	}
 	if (addr >= 8) {
-		base = (base << 8) | value;
-		if (addr == 11 && file_lib_hi) {
-			lib_lo = base + file_lib_lo;
-			lib_hi = base + file_lib_hi;
+		next_base = (next_base << 8) | value;
+		if (addr != 11 || next_base == base)
+			return;
+		/* a new program: leave out what ran before it */
+		base = next_base;
+		if (rel_lo < rel_hi) {
+			lib_lo = base + rel_lo;
+			lib_hi = base + rel_hi;
 		}
-		return;
-	}
-	if (file_path && (addr == 4 || addr == 5)) {
-		write_file(addr, value);
-		if (addr == 5)
-			clear_counters();
+		clear_counters();
 		return;
 	}
 	if (addr == 4 && nmarks < MAX_MARKS) {
 		marks[nmarks++] = (struct mark){ 4, value, ql_cycles - session_start };
 	} else if (addr == 5 && nsections < MAX_SECTIONS) {
 		struct section *s = &sections[nsections];
-		if (!top_rows(SECTION_ROWS, s->top, &s->distinct, &s->rows))
+		if (!(s->top = all_rows(&s->distinct)))
 			return;
 		s->value = value;
 		s->elapsed = ql_cycles - interval_start;
@@ -183,21 +156,24 @@ static uint8_t *put_word(uint8_t *bytes, uint32_t value)
 	return bytes + 4;
 }
 
-uint8_t *pc_profile_dump(uint32_t top, uint32_t *size)
+uint8_t *pc_profile_dump(uint32_t top, uint32_t section_top, int clear,
+			 uint32_t *size)
 {
-	struct row *rows = malloc((top ? top : 1) * sizeof(*rows));
 	uint32_t distinct, count, i, j;
+	struct row *rows = all_rows(&distinct);
 	uint64_t elapsed = ql_cycles - interval_start;
 	size_t total = 28 + (size_t)nmarks * 16;
 	uint8_t *out, *p;
 
-	if (!rows || !top_rows(top, rows, &distinct, &count)) {
-		free(rows);
+	if (!rows)
 		return NULL;
-	}
+	count = top < distinct ? top : distinct;
 	total += (size_t)count * 8;
-	for (i = 0; i < nsections; i++)
-		total += 20 + (size_t)sections[i].rows * 8;
+	for (i = 0; i < nsections; i++) {
+		struct section *s = &sections[i];
+		s->rows = section_top < s->distinct ? section_top : s->distinct;
+		total += 20 + (size_t)s->rows * 8;
+	}
 	if (!(out = malloc(total))) {
 		free(rows);
 		return NULL;
@@ -233,8 +209,10 @@ uint8_t *pc_profile_dump(uint32_t top, uint32_t *size)
 		}
 	}
 	free(rows);
-	nmarks = nsections = 0;
-	clear_counters();
+	if (clear) {
+		clear_sections();
+		clear_counters();
+	}
 	*size = total;
 	return out;
 }

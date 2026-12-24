@@ -13,7 +13,10 @@
 #include "QL68000.h"
 #include "QL_screen.h"
 #include "pc_profile.h"
-#include "test_hooks.h"
+#include "qimsi.h"
+#include "qimi.h"
+#include "ice.h"
+#include "thor.h"
 
 extern uint32_t mem_limit;
 extern int display_mode;
@@ -110,13 +113,17 @@ void mcp_bridge_capture(void)
 		uint32_t bytes = 0;
 		switch (op) {
 		case PROFILE_START:
-			if (address > size || !pc_profile_start(address, size))
-				status = address > size ? INVALID : UNAVAILABLE;
+			/* request[12] = relative to the program of the guest */
+			if ((int32_t)address > (int32_t)size)
+				status = INVALID;
+			else if (!pc_profile_start(address, size, request[12]))
+				status = UNAVAILABLE;
 			break;
 		case PROFILE_DUMP:
 			if (!pc_profile_counts)
 				status = UNAVAILABLE;
-			else if (!(payload = pc_profile_dump(address, &bytes)))
+			else if (!(payload = pc_profile_dump(address, size,
+							  !request[12], &bytes)))
 				status = UNAVAILABLE;
 			break;
 		default:
@@ -257,11 +264,18 @@ int mcp_bridge_poll(void)
 		int b = (int32_t)get_word(request + 8);
 		int ok = op == MOUSE_MOVE ? (a >= -1000 && a <= 1000 && b >= -1000 && b <= 1000)
 					  : (a >= 0 && a <= 7);
-		if (ok && host_mouse_mapped()) {
-			if (op == MOUSE_MOVE)
-				host_mouse_move(a, b);
-			else
-				host_mouse_buttons(a);
+		if (ok && (qimsi_mapped || qimi_mapped || ice_mapped || thor_mapped)) {
+			if (op == MOUSE_MOVE) {
+				if (qimsi_mapped) qimsi_move(a, b);
+				if (qimi_mapped) qimi_move(a, b);
+				if (ice_mapped) ice_move(a, b);
+				if (thor_mapped) thor_move(a, b);
+			} else {
+				if (qimsi_mapped) qimsi_buttons(a);
+				if (qimi_mapped) qimi_buttons(a & 3);
+				if (ice_mapped) ice_buttons(a);
+				if (thor_mapped) thor_buttons(a);
+			}
 			set_response(OK, 0);
 		} else {
 			set_response(ok ? UNAVAILABLE : INVALID, 0);

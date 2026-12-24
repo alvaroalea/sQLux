@@ -24,7 +24,6 @@
 
 #ifdef SQLUX_MCP_BRIDGE
 #include "mcp_bridge.h"
-#include "test_hooks.h"
 #endif
 
 #define SWAP_SHIFT 0x100
@@ -2125,7 +2124,6 @@ void QLSDLProcessEvents(void)
 #ifdef SQLUX_MCP_BRIDGE
 		if (!mcp_bridge_poll())
 			return;
-		test_hooks_poll();
 #endif
 		// Blocking wait: without events the thread sleeps instead of
 		// spinning (polling SDL_PollEvent kept a whole core busy). Key

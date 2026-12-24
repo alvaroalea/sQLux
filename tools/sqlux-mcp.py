@@ -112,23 +112,33 @@ TOOLS = [
         "Start counting the 68008 cycles spent at each instruction address, or "
         "reset the counters if already running. With lib_lo and lib_hi (absolute "
         "addresses) the cycles spent inside that range, for example a C library, "
-        "are charged to the last address outside it, that is, to its caller.",
+        "are charged to the last address outside it, that is, to its caller. With "
+        "lib_relative they are offsets from the address that the guest program "
+        "gives in ROM addresses 8 to 11 (see profile_dump), and can be negative.",
         {
-            "lib_lo": {"type": "integer", "minimum": 0, "maximum": 0xFFFFFF},
-            "lib_hi": {"type": "integer", "minimum": 0, "maximum": 0xFFFFFF},
+            "lib_lo": {"type": "integer", "minimum": -0xFFFFFF, "maximum": 0xFFFFFF},
+            "lib_hi": {"type": "integer", "minimum": -0xFFFFFF, "maximum": 0xFFFFFF},
+            "lib_relative": {"type": "boolean", "default": False},
         },
     ),
     tool(
         "profile_dump",
         "Return the busiest instruction addresses since profile_start or the "
-        "previous dump, then clear the counters. Each entry has the address and "
+        "previous dump, then clear everything (unless clear is false, for example "
+        "to wait for a mark). Each entry has the address and "
         "its cycles. While the profiler runs, the guest program can also write "
         "bytes to ROM addresses 4 to 11, which a real QL ignores: address 4 records "
         "a mark (value and cycles since profile_start, returned in marks), address 5 "
-        "closes a section (the 32 busiest addresses are saved with the written value "
+        "closes a section (the counters are saved with the written value, section_top "
+        "addresses are returned "
         "in sections, and the counters restart), addresses 8 to 11 give the address "
-        "where the program is loaded, high byte first (returned in base, 0 = none).",
-        {"top": {"type": "integer", "minimum": 1, "maximum": 4096, "default": 100}},
+        "where the program is loaded, high byte first (returned in base, 0 = none; a new one restarts the counters).",
+        {
+            "top": {"type": "integer", "minimum": 0, "maximum": 0x80000, "default": 100},
+            "section_top": {"type": "integer", "minimum": 0, "maximum": 0x80000,
+                            "default": 32},
+            "clear": {"type": "boolean", "default": True},
+        },
     ),
     tool(
         "profile_stop",
@@ -242,6 +252,12 @@ def integer(value, minimum, maximum, label):
     return value
 
 
+def boolean(value, label):
+    if type(value) is not bool:
+        raise ValueError(f"{label} must be true or false")
+    return value
+
+
 def text_result(value, error=False):
     return {"content": [{"type": "text", "text": value}], "isError": error}
 
@@ -294,13 +310,18 @@ def call_tool(emulator, name, args):
         emulator.request(MOUSE_BUTTONS, sum(BUTTONS[item] for item in buttons))
         return text_result("Mouse buttons held: " + (", ".join(buttons) or "none"))
     elif name == "profile_start":
-        low = integer(args.get("lib_lo", 0), 0, 0xFFFFFF, "lib_lo")
-        high = integer(args.get("lib_hi", 0), 0, 0xFFFFFF, "lib_hi")
-        emulator.request(PROFILE_START, low, high)
+        relative = boolean(args.get("lib_relative", False), "lib_relative")
+        lowest = -0xFFFFFF if relative else 0
+        low = integer(args.get("lib_lo", 0), lowest, 0xFFFFFF, "lib_lo")
+        high = integer(args.get("lib_hi", 0), lowest, 0xFFFFFF, "lib_hi")
+        emulator.request(PROFILE_START, low & 0xFFFFFFFF, high & 0xFFFFFFFF,
+                         bytes([relative]))
         return text_result("Profiler running")
     elif name == "profile_dump":
-        top = integer(args.get("top", 100), 1, 4096, "top")
-        data = emulator.request(PROFILE_DUMP, top)
+        top = integer(args.get("top", 100), 0, 0x80000, "top")
+        section_top = integer(args.get("section_top", 32), 0, 0x80000, "section_top")
+        clear = boolean(args.get("clear", True), "clear")
+        data = emulator.request(PROFILE_DUMP, top, section_top, bytes([not clear]))
         cycles_hi, cycles_lo, distinct, count, nmarks, nsections, base = struct.unpack_from("!7I", data)
         words = struct.unpack_from(f"!{(len(data) - 28) // 4}I", data, 28)
         position = 0
