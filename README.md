@@ -46,8 +46,27 @@ regular SDL renderer with shaders disabled.
 | `mouse_move` | Move the emulated mouse (`--mouse QIMSI`, `QIMI`, `ICE` or `THOR`) by `dx`, `dy` (−1000 to 1000), like a host mouse. Fails if no mouse is mapped. |
 | `mouse_buttons` | Hold the given `buttons` (`left`, `right`, `middle`) until the next call; an empty list releases all. The QIMI has no middle button. |
 | `profile_start` | Start counting 68008 cycles per instruction address, or reset the counters. Optional `lib_lo`/`lib_hi` charge the cycles spent in that address range (a C library, for example) to its caller; with `lib_relative` they are offsets from the address that the program gives (see `profile_dump`). |
-| `profile_dump` | Return the `top` (default 100) busiest addresses with their cycles, the elapsed cycles and the number of distinct addresses, then clear everything; with `clear` false it is kept, for example to wait for a mark. While the profiler runs, byte writes by the guest to ROM addresses 4–11 (ignored by a real QL) talk to it: address 4 records a mark with the written value, address 5 closes a section (the counters are kept with the value and restart; its `section_top` busiest addresses are returned, 32 by default), and addresses 8–11 give the address where the program is loaded, high byte first (the counters restart if it is a new one). They come back in `marks`, `sections` and `base`. |
+| `profile_dump` | Return the `top` (default 100) busiest addresses with their cycles, the elapsed cycles and the number of distinct addresses, then clear everything; with `clear` false it is kept, for example to wait for a mark, and `take_events` then removes only the marks and sections that were returned. While the profiler runs, byte writes by the guest to ROM addresses 4–11 (ignored by a real QL) talk to it: address 4 records a mark with the written value, address 5 closes a section (the counters are kept with the value and restart; its `section_top` busiest addresses are returned, 32 by default), and addresses 8–11 give the address where the program is loaded, high byte first (the counters restart if it is a new one). They come back in `marks`, `sections` and `base`. |
 | `profile_stop` | Stop the profiler and free its counters. |
+| `ay_log_start` | Start recording the writes to the AY registers (QSound or QLIONT), or empty the log. `SOUND` must not be 0; `SDL_AUDIODRIVER=dummy` is enough. |
+| `ay_log_read` | Return the `writes` since the previous read, as `[cycles, register, value]`, and empty the log (65,536 fit; `lost` counts the rest). |
+| `ay_log_stop` | Stop recording. |
+
+### Scripts: `sqlux-run`
+
+`tools/sqlux-run.py` (installed as `sqlux-run`) uses the same connection from a
+script or a makefile. It starts its own emulator, without a window or sound,
+does some steps in order and closes it, so a project needs no build of its own
+with test hooks:
+
+```bash
+sqlux-run.py -f test.ini --prof profile.txt wait:12 key:f1 shot:menu.png mark:255:60
+```
+
+There are steps for keys, mouse, screen images and dumps, memory, and to wait for
+a mark of the program or for a text in a file; options for the cycle profile
+(`--prof`), the AY log (`--ay-log`) and a timed mouse script (`--mouse`); and
+`--stdin` to control it from a shell script. See `sqlux-run.py --help`.
 
 <a id="releases-anchor"></a>
 # Releases

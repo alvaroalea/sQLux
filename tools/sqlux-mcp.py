@@ -16,7 +16,9 @@ VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MODIFIERS = {"alt": 1, "ctrl": 2, "shift": 4}
 BUTTONS = {"left": 1, "right": 2, "middle": 4}
 (KEY, MEMORY, SCREEN_MEMORY, SCREEN_IMAGE, MOUSE_MOVE, MOUSE_BUTTONS,
- PROFILE_START, PROFILE_DUMP, PROFILE_STOP, KEYROW) = range(1, 11)
+ PROFILE_START, PROFILE_DUMP, PROFILE_STOP, KEYROW,
+ AY_LOG_START, AY_LOG_READ, AY_LOG_STOP) = range(1, 14)
+CLEAR, KEEP, TAKE = range(3)  # after a profile_dump
 
 
 def tool(name, description, properties, required=()):
@@ -138,6 +140,12 @@ TOOLS = [
             "section_top": {"type": "integer", "minimum": 0, "maximum": 0x80000,
                             "default": 32},
             "clear": {"type": "boolean", "default": True},
+            "take_events": {
+                "type": "boolean", "default": False,
+                "description": "With clear false: remove the returned marks and "
+                               "sections, to read them little by little (up to "
+                               "4096 marks and 64 sections fit; lost counts the rest)",
+            },
         },
     ),
     tool(
@@ -145,6 +153,21 @@ TOOLS = [
         "Stop the profiler and free its counters.",
         {},
     ),
+    tool(
+        "ay_log_start",
+        "Start recording the writes to the AY sound chip registers (QSound or "
+        "QLIONT), or empty the log if already recording. It needs an audio device; "
+        "SDL_AUDIODRIVER=dummy is enough.",
+        {},
+    ),
+    tool(
+        "ay_log_read",
+        "Return the AY register writes since ay_log_start or the previous read and "
+        "empty the log. Each write is [cycles since ay_log_start, register, value]; "
+        "up to 65536 fit, lost counts the rest.",
+        {},
+    ),
+    tool("ay_log_stop", "Stop recording the AY register writes.", {}),
 ]
 
 
@@ -171,6 +194,8 @@ UNAVAILABLE = {
     MOUSE_BUTTONS: "No mouse is mapped in this sQLux configuration",
     PROFILE_START: "Could not allocate the profile counters",
     PROFILE_DUMP: "The profiler is not running. Call profile_start first",
+    AY_LOG_START: "Could not allocate the AY log",
+    AY_LOG_READ: "The AY log is not running. Call ay_log_start first",
 }
 
 
@@ -321,9 +346,12 @@ def call_tool(emulator, name, args):
         top = integer(args.get("top", 100), 0, 0x80000, "top")
         section_top = integer(args.get("section_top", 32), 0, 0x80000, "section_top")
         clear = boolean(args.get("clear", True), "clear")
-        data = emulator.request(PROFILE_DUMP, top, section_top, bytes([not clear]))
-        cycles_hi, cycles_lo, distinct, count, nmarks, nsections, base = struct.unpack_from("!7I", data)
-        words = struct.unpack_from(f"!{(len(data) - 28) // 4}I", data, 28)
+        take_events = boolean(args.get("take_events", False), "take_events")
+        after = CLEAR if clear else TAKE if take_events else KEEP
+        data = emulator.request(PROFILE_DUMP, top, section_top, bytes([after]))
+        cycles_hi, cycles_lo, distinct, count, nmarks, nsections, base, lost = (
+            struct.unpack_from("!8I", data))
+        words = struct.unpack_from(f"!{(len(data) - 32) // 4}I", data, 32)
         position = 0
 
         def take(n):
@@ -343,20 +371,36 @@ def call_tool(emulator, name, args):
             marks.append({"value": value, "cycles": (hi << 32) | lo})
         sections = []
         for _ in range(nsections):
-            value, hi, lo, section_distinct, n = take(5)
+            value, hi, lo, end_hi, end_lo, section_distinct, n = take(7)
             sections.append({
                 "value": value, "elapsed_cycles": (hi << 32) | lo,
+                "cycles": (end_hi << 32) | end_lo,
                 "distinct_addresses": section_distinct, "entries": rows(n),
             })
         result = {
             "elapsed_cycles": (cycles_hi << 32) | cycles_lo,
             "distinct_addresses": distinct, "entries": entries,
-            "marks": marks, "sections": sections, "base": base,
+            "marks": marks, "sections": sections, "base": base, "lost": lost,
         }
         return {**text_result(json.dumps(result)), "structuredContent": result}
     elif name == "profile_stop":
         emulator.request(PROFILE_STOP)
         return text_result("Profiler stopped")
+    elif name == "ay_log_start":
+        emulator.request(AY_LOG_START)
+        return text_result("Recording the AY register writes")
+    elif name == "ay_log_read":
+        data = emulator.request(AY_LOG_READ)
+        count, lost = struct.unpack_from("!2I", data)
+        result = {
+            "writes": [[(hi << 32) | lo, both >> 8, both & 255]
+                       for both, hi, lo in struct.iter_unpack("!3I", data[8:])],
+            "lost": lost,
+        }
+        return {**text_result(json.dumps(result)), "structuredContent": result}
+    elif name == "ay_log_stop":
+        emulator.request(AY_LOG_STOP)
+        return text_result("AY log stopped")
     elif name == "read_screen_memory":
         data = emulator.request(SCREEN_MEMORY)
         address, width, height, stride, mode, blank = struct.unpack_from("!6I", data)

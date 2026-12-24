@@ -13,6 +13,7 @@
 #include "QL68000.h"
 #include "QL_screen.h"
 #include "pc_profile.h"
+#include "ay_log.h"
 #include "qimsi.h"
 #include "qimi.h"
 #include "ice.h"
@@ -23,7 +24,8 @@ extern int display_mode;
 extern volatile bool is_display_blank;
 
 enum { KEY = 1, MEMORY, SCREEN_MEMORY, SCREEN_IMAGE, MOUSE_MOVE, MOUSE_BUTTONS,
-       PROFILE_START, PROFILE_DUMP, PROFILE_STOP, KEYROW };
+       PROFILE_START, PROFILE_DUMP, PROFILE_STOP, KEYROW,
+       AY_LOG_START, AY_LOG_READ, AY_LOG_STOP };
 enum { OK, INVALID, UNAVAILABLE };
 enum { IDLE, CAPTURE_REQUESTED, CAPTURE_READY };
 
@@ -120,14 +122,27 @@ void mcp_bridge_capture(void)
 				status = UNAVAILABLE;
 			break;
 		case PROFILE_DUMP:
-			if (!pc_profile_counts)
+			if (request[12] > PC_PROFILE_TAKE)
+				status = INVALID;
+			else if (!pc_profile_counts)
 				status = UNAVAILABLE;
 			else if (!(payload = pc_profile_dump(address, size,
-							  !request[12], &bytes)))
+							  request[12], &bytes)))
+				status = UNAVAILABLE;
+			break;
+		case PROFILE_STOP:
+			pc_profile_stop();
+			break;
+		case AY_LOG_START:
+			if (!ay_log_start())
+				status = UNAVAILABLE;
+			break;
+		case AY_LOG_READ:
+			if (!ay_log_writes || !(payload = ay_log_read(&bytes)))
 				status = UNAVAILABLE;
 			break;
 		default:
-			pc_profile_stop();
+			ay_log_stop();
 		}
 		set_response(status, status == OK ? bytes : 0);
 		SDL_AtomicSet(&capture_state, CAPTURE_READY);
@@ -242,7 +257,8 @@ int mcp_bridge_poll(void)
 
 	uint32_t op = get_word(request);
 	if ((op >= MEMORY && op <= SCREEN_IMAGE) ||
-	    (op >= PROFILE_START && op <= PROFILE_STOP)) {
+	    (op >= PROFILE_START && op <= PROFILE_STOP) ||
+	    (op >= AY_LOG_START && op <= AY_LOG_STOP)) {
 		SDL_AtomicSet(&capture_state, CAPTURE_REQUESTED);
 		return 1;
 	}

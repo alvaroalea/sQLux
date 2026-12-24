@@ -20,7 +20,7 @@ struct row {
 
 struct section {
 	uint8_t value;
-	uint64_t elapsed;
+	uint64_t elapsed, cycles;
 	uint32_t distinct, rows;
 	struct row *top; /* all of them, by cycles */
 };
@@ -30,7 +30,7 @@ static uint32_t lib_lo, lib_hi, last_pc;
 static uint64_t session_start, interval_start;
 static struct mark marks[MAX_MARKS];
 static struct section sections[MAX_SECTIONS];
-static uint32_t nmarks, nsections;
+static uint32_t nmarks, nsections, lost;
 static uint32_t base, next_base; /* of the program, from the guest */
 static int32_t rel_lo, rel_hi; /* library, from base */
 
@@ -44,7 +44,7 @@ static void clear_sections(void)
 {
 	while (nsections)
 		free(sections[--nsections].top);
-	nmarks = 0;
+	nmarks = lost = 0;
 }
 
 int pc_profile_start(int32_t lo, int32_t hi, int relative)
@@ -134,14 +134,20 @@ void pc_profile_guest_write(uint32_t addr, uint8_t value)
 		clear_counters();
 		return;
 	}
-	if (addr == 4 && nmarks < MAX_MARKS) {
-		marks[nmarks++] = (struct mark){ 4, value, ql_cycles - session_start };
-	} else if (addr == 5 && nsections < MAX_SECTIONS) {
+	if (addr == 4) {
+		if (nmarks < MAX_MARKS)
+			marks[nmarks++] = (struct mark){ 4, value, ql_cycles - session_start };
+		else
+			lost++;
+	} else if (addr == 5) {
 		struct section *s = &sections[nsections];
-		if (!(s->top = all_rows(&s->distinct)))
+		if (nsections == MAX_SECTIONS || !(s->top = all_rows(&s->distinct))) {
+			lost++;
 			return;
+		}
 		s->value = value;
 		s->elapsed = ql_cycles - interval_start;
+		s->cycles = ql_cycles - session_start;
 		nsections++;
 		clear_counters();
 	}
@@ -156,23 +162,28 @@ static uint8_t *put_word(uint8_t *bytes, uint32_t value)
 	return bytes + 4;
 }
 
-uint8_t *pc_profile_dump(uint32_t top, uint32_t section_top, int clear,
-			 uint32_t *size)
+uint8_t *pc_profile_dump(uint32_t top, uint32_t section_top,
+			 enum pc_profile_clear clear, uint32_t *size)
 {
-	uint32_t distinct, count, i, j;
-	struct row *rows = all_rows(&distinct);
+	uint32_t distinct = 0, count, i, j;
+	struct row *rows = NULL;
 	uint64_t elapsed = ql_cycles - interval_start;
-	size_t total = 28 + (size_t)nmarks * 16;
+	size_t total = 32 + (size_t)nmarks * 16;
 	uint8_t *out, *p;
 
-	if (!rows)
-		return NULL;
+	if (top) {
+		if (!(rows = all_rows(&distinct)))
+			return NULL;
+	} else { /* a client that polls for marks: do not sort */
+		for (i = 0; i < PC_PROFILE_SLOTS; i++)
+			distinct += pc_profile_counts[i] != 0;
+	}
 	count = top < distinct ? top : distinct;
 	total += (size_t)count * 8;
 	for (i = 0; i < nsections; i++) {
 		struct section *s = &sections[i];
 		s->rows = section_top < s->distinct ? section_top : s->distinct;
-		total += 20 + (size_t)s->rows * 8;
+		total += 28 + (size_t)s->rows * 8;
 	}
 	if (!(out = malloc(total))) {
 		free(rows);
@@ -186,6 +197,7 @@ uint8_t *pc_profile_dump(uint32_t top, uint32_t section_top, int clear,
 	p = put_word(p, nmarks);
 	p = put_word(p, nsections);
 	p = put_word(p, base);
+	p = put_word(p, lost);
 	for (i = 0; i < count; i++) {
 		p = put_word(p, rows[i].address);
 		p = put_word(p, rows[i].cycles);
@@ -201,6 +213,8 @@ uint8_t *pc_profile_dump(uint32_t top, uint32_t section_top, int clear,
 		p = put_word(p, s->value);
 		p = put_word(p, s->elapsed >> 32);
 		p = put_word(p, (uint32_t)s->elapsed);
+		p = put_word(p, s->cycles >> 32);
+		p = put_word(p, (uint32_t)s->cycles);
 		p = put_word(p, s->distinct);
 		p = put_word(p, s->rows);
 		for (j = 0; j < s->rows; j++) {
@@ -209,10 +223,10 @@ uint8_t *pc_profile_dump(uint32_t top, uint32_t section_top, int clear,
 		}
 	}
 	free(rows);
-	if (clear) {
+	if (clear != PC_PROFILE_KEEP)
 		clear_sections();
+	if (clear == PC_PROFILE_CLEAR)
 		clear_counters();
-	}
 	*size = total;
 	return out;
 }

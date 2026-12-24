@@ -7,6 +7,9 @@
  */
 
 #include "qsound.h"
+#ifdef SQLUX_MCP_BRIDGE
+#include "ay_log.h"
+#endif
 #include <string.h>
 #include <stdio.h>
 
@@ -150,6 +153,9 @@ static void ayemu_step_envelope(void) {
 }
 
 static void ayemu_write_reg(uint8_t reg, uint8_t val) {
+#ifdef SQLUX_MCP_BRIDGE
+    if (ay_log_writes) ay_log_add(reg, val);
+#endif
     if (reg > 13) return;
     qs.regs[reg] = val;
     if (reg == 13) {
