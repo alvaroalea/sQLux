@@ -164,6 +164,7 @@ add_executable(
   QL_sound.c
   qsound.c
   qimsi.c
+  trump.c
   qimi.c
   ice.c
   thor.c
