@@ -14,7 +14,7 @@ And two more are made from them:
 
 `devel` is an integration branch: it only receives merges of the two topic
 branches. The topic branches are the source of truth, and nothing is edited
-directly in `devel`.
+directly in `devel`, except this file.
 
 ## Creating `devel`
 
@@ -42,6 +42,15 @@ git push
 git checkout mcp-bridge
 git merge devel
 git push
+```
+
+This file is only in `devel`; it was removed from `mcp-bridge`. When it has
+changed, `git merge devel` stops there with "deleted by us / modify/delete".
+Keep it removed:
+
+```bash
+git rm docs/subprojects-howto.md
+git commit --no-edit
 ```
 
 Each merge into `devel` only brings what is new in that branch, and
@@ -131,7 +140,7 @@ Y otras dos se hacen a partir de ellas:
 
 `devel` es una rama de integración: solo recibe merges de las dos ramas
 temáticas. Las ramas temáticas son la fuente de verdad y en `devel` no se
-edita nada directamente.
+edita nada directamente, salvo este fichero.
 
 ## Crear `devel`
 
@@ -158,6 +167,15 @@ git push
 git checkout mcp-bridge
 git merge devel
 git push
+```
+
+Este fichero solo está en `devel`; en `mcp-bridge` se ha quitado. Cuando haya
+cambiado, `git merge devel` se parará ahí con "modificar/borrar". Déjalo
+quitado:
+
+```bash
+git rm docs/subprojects-howto.md
+git commit --no-edit
 ```
 
 Cada merge a `devel` solo trae lo nuevo de esa rama, y
