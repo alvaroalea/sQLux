@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Cycle counted CPU timing: every instruction charges its real 68008 cycle cost, and `SPEED = 1` is now the 7.5 MHz clock of an original QL
 - Exact DIVU and DIVS timing when the divisor is a register, following the algorithm by Jorge Cwik
 - `CPU_TIMING` option to use 68000 (16 bit bus) instruction timings
-- `CPU_TIMING = 68000` and the new `68020` (32 bit bus) model a QL with an accelerator: 16 MHz and 25 MHz clocks (`SPEED` is multiplied by 2 and 8), the first 64K of RAM and the I/O on the 8 bit bus of the QL, the rest of the RAM and the ROM on the wide bus, and ZX8301 contention only on the writes to the first 64K
+- `CPU_TIMING = 68000` and the new `68020` (32 bit bus) model a QL with an accelerator: clocks of 16 MHz and 25 MHz at `SPEED = 1`; the area from 48K to 128K and the one above RAMTOP are on the 8 bit bus of the QL, and so are the writes to the first 64K of RAM, the only ones that wait for the ZX8301; the rest uses the wide bus
 - `tools/validate_cycles.py` to check the 68000 timing table against the Tom Harte ProcessorTests
 - Bit level microdrive emulation through the ZX8302 registers ($18020-$18023), translated from the MiSTer QL core. New options `MDV1`, `MDV2` (cartridge images) and `MDV_REVERSE`
 - Beam position counted in emulated clock cycles from each vertical sync, with lines of 64 us (63.2 us NTSC), used by the line by line screen capture and the memory contention. The first visible line is 32 lines after the frame interrupt, measured on a real QL (`ZX8301_VSYNC_LINES` option)
@@ -25,12 +25,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `tools/timing_tests_bas`: SuperBASIC timing tests to compare a real QL with the emulator
 - F12 resets the QL: the 68008 and the IPC start again and the ROM boots, with the files and channels of the emulator's devices closed and its drivers and BASIC extensions linked again
 - `IPC_ROM` option: low level emulation of the IPC (Intel 8049) running its original firmware: keyboard matrix scanning, speaker output and the serial link with the ZX8302
+- MCP server for automated testing: send key presses and chords, read QL memory and screen memory, and capture the screen as a PNG through the stdio launcher on Linux and macOS
 
 ### Changed
 - The speed limiter counts the emulated clock cycles actually executed instead of fixed chunks of instructions
 - The emulator waits for the host clock at the end of the last visible line instead of at the frame interrupt, so the keys pressed while it waits are seen in the next frame interrupt: one frame less of input lag (from a key press to the picture, 9.4 ms on average instead of 14.7 ms). The speed of the QL does not change
 - `IPC_ROM`: the keyboard matrix holds the keys really held, and changes that reach the 8049 together are kept 10 ms apart, so that fast typing does not lose keys that a QL would accept
 - `IPC_ROM`: SHIFT, CTRL and ALT follow the physical keys while another key is held (a game can read them together with a direction); only a symbol that the host keymap translates to a QL key with other modifiers changes them
+- `ZX8301_CONTENTION`: the bus accesses of every instruction (program words, data and the internal cycles between them) follow the order of the 68000, as in the Tom Harte 68000 tests, so each access waits for the ZX8301 at the cycle it starts on a real QL. Before, all the program words were fetched at the start of the instruction. A `DBcc` that leaves its loop reads three program words, and the words read after a jump wait or not depending on where it lands. Loops with their code and data in the internal RAM now take the same time as on a real QL
+- CPU: `MULU` and `MULS` with the operand in memory take their exact time (2 cycles per bit, as with a register operand) instead of an average, and `JMP (d8,An,Xn)` and `JMP (d8,PC,Xn)` take 22 cycles on the 68008 (two program reads and 6 internal cycles, as in the Tom Harte 68000 tests)
+- `ZX8301_CONTENTION`: an interrupt makes its bus accesses in the order of the 68000 (PC low word, IACK cycle, SR, PC high word, vector, first program words of the handler) with its internal cycles between them, so the stack writes wait for the ZX8301 at their real time
+- `ZX8301_CONTENTION`: `TRAP` makes its bus accesses in the order of the 68000 (PC low word, SR, PC high word, vector, first program words of the handler), so the stack writes wait for the ZX8301 at their real time, and the program words of the handler wait only if the handler is in the internal RAM, not the `TRAP`
+- `ZX8301_CONTENTION`: the interrupt acknowledge cycle (autovector, VPA) waits for the E clock, so it takes 9 to 18 cycles instead of 4, depending on where it falls in the E period, as measured on a real QL
+- `ZX8301_CONTENTION`: writes to the peripheral registers wait for the ZX8301 as RAM writes do, with at least one wait state, as measured on a real QL
+- `ZX8301_CONTENTION`: the frame interrupt is taken after the running instruction only if it arrives before the last prefetch of that instruction; otherwise one more instruction runs first, as measured on a real QL
 
 ### Fixed
 - QXL.WIN: a file created in a directory that already existed (made by a real QL) was put in the root, and was not found afterwards when it came after the directory in the root
@@ -44,6 +52,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - QSound: tone and noise generators follow jt49: a null period mutes the generator instead of producing the highest frequency, and the noise output has the polarity of the real chip
 - Microdrives: an empty drive, or none selected, keeps the GAP line of the ZX8302 high, and the gap interrupt is raised by the rising edge of GAP and its mask bit, as in zx8302.v. QDOS can tell that a drive is empty: a program that looked into an empty `mdv2_` (La Abadia del Crimen) hung waiting for a gap
 - Minerva: F3 at the boot menu (dual screen, soft reset) no longer loses the drivers, the WIN_ units and the keyboard. The system variables move (to $30000) and the ROM init hook was already consumed: it is armed again by the `reset` instruction, and the base of the system variables is taken from MT.INF instead of being fixed at $28000
+- Mode 8: FLASH changes every 16 frames, as on a real QL (it changed every 32 redraws of the window, so half as fast at 50 Hz and not tied to the QL frames)
+- Keyboard: a key released after the modifiers had changed (1, then SHIFT, then 1 released, with a keymap where SHIFT+1 is another QL key) released that other key instead, and the first one stayed pressed: it repeated without end or, with `IPC_ROM`, the keyboard stopped answering. The release now frees the QL key sent when the key went down
+- `KBD = ES`: after a dead key (`^` or `¨`), the key sent in place of the next one stayed pressed when that one was not a vowel, so the keyboard got stuck, and with `IPC_ROM` the accented vowels were sent without their modifiers. The key sent is now released with its key and keeps its modifiers
+- `IPC_ROM`: a keypad key released with NUM LOCK off was not converted like its press, so the key it stands for (END for 1, a cursor key for 2, 4, 6 and 8...) stayed pressed
+- Keyboard without `IPC_ROM`: when the QL did not read the keyboard for a while, the 50th key pressed emptied the queue of keys and all of them were lost. Now the IPC keeps the first 7 keys and loses the ones after them, as the 8049 does on a QL
+- `IPC_ROM`: bit 6 of the IPC status (pin P2.6 of the 8049) reads 1, as on a real QL with nothing connected to the serial ports, so the IPC answers the status request with the same bits and timing as on the QL (it read 0)
+- A write to the IPC link ($18003) raises the interface interrupt (bit 1 of $18021), as on a real QL. Minerva finds it pending after the frame interrupt and polls the IPC a second time, so it makes two transactions with the IPC in every frame, as on a real QL
 
 ## 1.1.1 - 2025-03-12
 ### Changed

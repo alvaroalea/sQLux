@@ -1,11 +1,47 @@
 # sQLux (or QL Sux according to DaveP)
 
-sQLux is a [Sinclair QL](https://en.wikipedia.org/wiki/Sinclair_QL) emulator. It runs on Linux (including Rapsberry Pi), Mac and MS Windows. It is based on uQlx but with SDL2 used as its OS layer.
+sQLux is a [Sinclair QL](https://en.wikipedia.org/wiki/Sinclair_QL) emulator. It runs on Linux (including Rapsberry Pi), Mac and MS Windows. It is based on uQlx but with SDL3 used as its OS layer.
 
 sQLux adds several features over the uQlx base code. See the [Documentation](docs/sqlux.md) for more details.
 
 sQLux is in active development, with new functionality added regularly. However, the latest releases and packages are suitable for normal use.
 
+
+## MCP server
+
+On Linux and macOS, an MCP client can launch sQLux through the Python 3 stdio
+server. Build sQLux and configure a ROM as usual, then add a server entry like
+this to your client:
+
+```json
+{
+  "mcpServers": {
+    "sqlux": {
+      "command": "python3",
+      "args": [
+        "/path/to/sQLux/tools/sqlux-mcp.py",
+        "--cwd", "/path/to/ql-data",
+        "/path/to/sQLux/build/sqlux",
+        "-f", "sqlux.ini"
+      ]
+    }
+  }
+}
+```
+
+Use the directory containing your emulator configuration, ROMs and devices
+as `--cwd`. CMake installs the launcher as `sqlux-mcp`. The launcher starts a
+new emulator for the session and closes it when the client disconnects. It
+uses a private local connection to the emulator and requires only Python's
+standard library. For headless Linux, set `SDL_VIDEODRIVER=dummy`; sQLux then
+falls back to the software renderer and loads no shaders.
+
+| Tool | Input and result |
+| --- | --- |
+| `press_key` | Press and release an SDL key name, such as `F1`, `Return` or `A`. Use `modifiers` for any combination of `shift`, `ctrl` and `alt`. The default hold is 100 ms. |
+| `read_memory` | Read 1–65,536 bytes at a decimal or hex QL address, such as `"0x20000"`. Returns base64-encoded raw backing bytes. Reads bypass memory-mapped I/O handlers. |
+| `read_screen_memory` | Return the active screen buffer as base64 with its address, byte length, dimensions, stride, display mode and blanking state. |
+| `capture_screen` | Return the latest completed guest video frame as a native-resolution PNG. Screen data is available after the guest starts drawing frames. |
 
 <a id="releases-anchor"></a>
 # Releases
@@ -54,27 +90,22 @@ For more build tips, see Github Actions commands in `.github/workflows/*.yml` de
 ### Debian/Ubuntu
 
 ```
-apt install build-essential cmake git libsdl2-dev
+apt install build-essential cmake git libsdl3-dev
 ```
 ### Fedora
 
 ```
-dnf install cmake gcc gcc-c++ git SDL2-devel
+dnf install cmake gcc gcc-c++ git SDL3-devel
 ```
 
 ## All Platforms
 
-sQLux uses git submodules, so either clone with the `--recursive` argument.
+SDL 3.4 or later is needed for the CRT shader; with older SDL3 versions
+`SHADER` is ignored. The args, inih and sds libraries are downloaded by cmake
+when the build is configured.
 
 ```
-git clone --recursive https://github.com/SinclairQL/sQLux/
-```
-
-or after cloning
-
-```
-git submodule init
-git submodule update
+git clone https://github.com/SinclairQL/sQLux/
 ```
 
 ## Building Linux
@@ -97,7 +128,7 @@ sQLux has switched to using cmake as its build system
    Dependencies are available with [Homebrew](https://brew.sh/)
 
     ```sh
-    brew install cmake sdl2
+    brew install cmake sdl3
     ```
 
 2. Build and test
@@ -111,7 +142,7 @@ sQLux has switched to using cmake as its build system
 ## Building a universal macOS app
 
 This builds `sQLux.app`, a single bundle that runs natively on both Apple
-Silicon and Intel Macs (macOS 11 or later). cmake downloads SDL2 and builds
+Silicon and Intel Macs (macOS 11 or later). cmake downloads SDL3 and builds
 it as a universal static library, so the app has no Homebrew runtime
 dependencies.
 
@@ -133,30 +164,29 @@ dependencies.
 
 When started from the app bundle without a `sqlux.ini` in the working
 directory, sQLux uses `~/Library/Application Support/sQLux`. On first launch
-that directory is populated with the default `sqlux.ini`, ROMs, microdrive
-directories and shaders shipped in the bundle; files already there are never
-overwritten. Edit `sqlux.ini` there to change the configuration. Passing
+that directory is populated with the default `sqlux.ini`, ROMs and microdrive
+directories shipped in the bundle; files already there are never overwritten. Edit `sqlux.ini` there to change the configuration. Passing
 `-f`/`--config` keeps the usual behaviour.
 
 The bundle is ad-hoc signed. To sign for distribution, add
 `-DSQLUX_CODESIGN_IDENTITY="Developer ID Application: ..."` to the cmake
-configure step, then notarize the app. Shader support can be added with
-`-DSUPPORT_SHADERS=ON`.
+configure step, then notarize the app. The CRT shader (`SHADER` in
+`sqlux.ini`) is built in and uses Metal.
 
 ## Building MinGW on Linux
 
 Instructions based on debian/ubuntu distro, for other distros you will have to modify as appropriate
 
-Download the SDL2 mingw SDK and adapt the following to your environment/version.
-The SDL2 development libraries can be found [here](https://github.com/libsdl-org/SDL/releases):
+Download the SDL3 mingw SDK and adapt the following to your environment/version.
+The SDL3 development libraries can be found [here](https://github.com/libsdl-org/SDL/releases):
 
 ```sh
-    tar xvf SDL2-devel-2.32.8-mingw.tar.gz
-    cd SDL2-2.32.8/
-    sudo make cross
+    tar xvf SDL3-devel-3.4.20-mingw.tar.gz
+    cd SDL3-3.4.20/
+    sudo make install-x86_64 DESTDIR=/usr/x86_64-w64-mingw32
 ```
 
-Now the mingw version of SDL2 is available and we can build sQLux for Win64
+Now the mingw version of SDL3 is available and we can build sQLux for Win64
 
     make mingw64
 
@@ -166,12 +196,12 @@ Install MSYS2 from here https://www.msys2.org/
 
 Run the mingw64 environment
 
-Install the toolchain and SDL2
+Install the toolchain and SDL3
 
 ```sh
     pacman -Sy mingw-w64-x86_64-toolchain
     pacman -Sy mingw-w64-x86_64-cmake
-    pacman -Sy mingw-w64-x86_64-SDL2
+    pacman -Sy mingw-w64-x86_64-sdl3
 ```
 
 Create the build directory and compile
@@ -205,7 +235,7 @@ need to set RAMTOP = 256
 sQLux supports additional parameters over those used for uqlxrc. See the [Documentation](docs/sqlux.md) for more details.
 
 # Shader support
-sQLux has support for GPU shaders, to emulate the effects seen when using a CRT display. See the [Shader documentation](docs/shaders.md) for more details on how to build and run sQLux with GPU shaders.
+sQLux has support for GPU shaders, to emulate the effects seen when using a CRT display. See the [Shader documentation](docs/shaders.md) for more details.
 
 ## Developers notes
 
