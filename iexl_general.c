@@ -527,6 +527,8 @@ void ExecuteLoop(void)  /* fetch and dispatch loop */
       }
       if (zx_contention)
         zx8301_insn(t0, (uint32_t)((Ptr)pc - (Ptr)memBase) - 2, (uw16)code, extra);
+      else if (zx_wide)
+        zx8301_wide_insn(t0, (uint32_t)((Ptr)pc - (Ptr)memBase) - 2, (uw16)code, extra);
       qlux_table[code]();
       /* a TRAP ends in ExceptionProcessing(), once its handler is known */
       if (zx_contention && (exception < 32 || exception > 47))

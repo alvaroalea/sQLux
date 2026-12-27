@@ -67,12 +67,25 @@
 #define ZX_NTSC_LINE_PX   664
 #define ZX_NTSC_FRAME_PX  (ZX_NTSC_LINES * ZX_NTSC_LINE_PX)
 
-#define ZX_SPEED_NATIVE   20    /* speed = SPEED * 20 -> SPEED = 1 */
+/* Clock of each CPU at SPEED = 1, in units of 0.5 MHz */
+#define ZX_CLK_68008      15    /* 7.5 MHz */
+#define ZX_CLK_68000      32    /* 16 MHz */
+#define ZX_CLK_68020      50    /* 25 MHz */
+/* speed (SPEED * 20) by the clock: this is the one of a QL */
+#define ZX_SPEED_NATIVE   (20 * ZX_CLK_68008)
 
 extern uint64_t ql_cycles;          /* iexl_general.c */
+extern int32_t RTOP;                /* iexl_general.c */
 
 int zx_contention = 0;
-/* Speed of the 68008 (SPEED * 20; ZX_SPEED_NATIVE = a QL). The ZX8301 keeps
+
+/* ---- CPU with a wide bus (68000/68020), see zx8301_set_cpu() ---- */
+int zx_wide = 0;
+static int      zx_wide_cpu = 0;
+static unsigned zx_busbytes = 1;        /* width of its bus in bytes */
+static unsigned zx_clk = ZX_CLK_68008;  /* clock of the CPU */
+
+/* Speed of the CPU (SPEED * 20 * zx_clk; ZX_SPEED_NATIVE = a QL). The ZX8301 keeps
  * its timing in real time: with a faster CPU each of its chunks lasts more
  * CPU cycles, with a slower one fewer. */
 static int zx_speed = ZX_SPEED_NATIVE;
@@ -112,6 +125,14 @@ void zx8301_init(int contention, int ntsc, int vsync_lines)
 	zx_frame = ql_cycles;
 }
 
+void zx8301_set_cpu(int cpu)
+{
+	zx_wide_cpu = cpu == 68000 || cpu == 68020;
+	zx_busbytes = cpu == 68020 ? 4 : cpu == 68000 ? 2 : 1;
+	zx_clk = cpu == 68020 ? ZX_CLK_68020 :
+		 cpu == 68000 ? ZX_CLK_68000 : ZX_CLK_68008;
+}
+
 unsigned zx8301_hz(void)            { return zx_hz; }
 unsigned zx8301_lines(void)         { return zx_nlines; }
 unsigned zx8301_first_visible(void) { return zx_first; }
@@ -126,12 +147,15 @@ uint64_t zx8301_px_cycles(uint64_t frame_len, uint64_t px)
 	return frame_len * px / zx_frame_px;
 }
 unsigned zx8301_frame_cycles(void)  { return zx_nlines * zx_line_cyc; }
-unsigned zx8301_speed_unit(void)    { return zx8301_frame_cycles() / ZX_SPEED_NATIVE; }
+unsigned zx8301_speed_unit(void)
+{
+	return zx8301_frame_cycles() * zx_clk / ZX_SPEED_NATIVE;
+}
 
-/* Cycles of the 68008 in one frame at a given speed (SPEED * 20) */
+/* Cycles of the CPU in one frame at a given speed (SPEED * 20) */
 uint64_t zx8301_frame_budget(int speed)
 {
-	return (uint64_t)speed * zx8301_frame_cycles() / ZX_SPEED_NATIVE;
+	return (uint64_t)speed * zx_clk * zx8301_frame_cycles() / ZX_SPEED_NATIVE;
 }
 
 uint64_t zx8301_line_time(uint64_t frame_start, uint64_t frame_len,
@@ -145,6 +169,7 @@ uint64_t zx8301_line_time(uint64_t frame_start, uint64_t frame_len,
 void zx8301_frame(uint64_t now, int speed)
 {
 	/* now is the exact cycle at which the frame starts (general.c) */
+	speed *= (int)zx_clk;
 	zx_frame = now - (speed > 0 ? (uint64_t)ZX_GRID_LEAD * (unsigned)speed /
 					      ZX_SPEED_NATIVE
 				    : 0);
@@ -152,7 +177,8 @@ void zx8301_frame(uint64_t now, int speed)
 	zx_speed = speed;
 	/* Contention at any speed except unlimited, where there is no real time
 	 * to follow */
-	zx_contention = zx_contention_cfg && speed > 0;
+	zx_contention = zx_contention_cfg && !zx_wide_cpu && speed > 0;
+	zx_wide = zx_wide_cpu && speed > 0;
 }
 
 static void zx_locate_line(uint64_t c)
@@ -384,4 +410,78 @@ void zx8301_data(int wait, unsigned bytes, int is_write)
 		return;
 	}
 	zx_data(wait, bytes, is_write);
+}
+
+/*
+ * CPU with a wide bus: a 68000 (16 bits) or a 68020 (32 bits) in a QL with an
+ * accelerator card. The cost of the instruction (cycles68k.c) already has all
+ * its accesses on the wide bus; an access to an area of the 8 bit bus takes
+ * one access per byte instead of one per width of the bus:
+ *
+ *    0K-48K       system ROM               wide
+ *   48K-128K      ROM port, cards, I/O     8 bits
+ *   128K-192K     screen and system RAM    reads: wide; writes: 8 bits, and
+ *                                          they wait for the ZX8301
+ *   192K-RAMTOP   RAM                      wide
+ *   from RAMTOP   other cards              8 bits
+ */
+enum { ZX_BUS_WIDE, ZX_BUS_NARROW, ZX_BUS_WAIT };
+
+static int zx_bus_of(uint32_t addr, int is_write)
+{
+	addr &= 0xFFFFFF;
+	if (addr >= (uint32_t)RTOP)
+		return ZX_BUS_NARROW;
+	if (addr < ZX_WIDE_ROM_END || addr >= ZX_WRITE_RAM_END)
+		return ZX_BUS_WIDE;
+	if (addr < ZX_RAM_BASE)
+		return ZX_BUS_NARROW;
+	return is_write ? ZX_BUS_WAIT : ZX_BUS_WIDE;
+}
+
+/* What 'bytes' bytes cost on the 8 bit bus over what they cost on the wide
+ * one, already charged */
+static unsigned zx_narrow_extra(unsigned bytes)
+{
+	return ZX_CPU_ACCESS * (bytes - (bytes + zx_busbytes - 1) / zx_busbytes);
+}
+
+void zx8301_wide_data(uint32_t addr, unsigned bytes, int is_write)
+{
+	int bus = zx_bus_of(addr, is_write);
+	unsigned extra;
+
+	if (bus == ZX_BUS_WIDE)
+		return;
+	extra = zx_narrow_extra(bytes);
+	if (bus == ZX_BUS_WAIT && zx_contention_cfg) {
+		/* A write is the last thing an instruction does: it starts
+		 * where the cost already charged ends */
+		uint64_t t = ql_cycles + extra - ZX_CPU_ACCESS * bytes;
+
+		if (t < zx_bus_t || t > ql_cycles)
+			t = zx_bus_t;
+		for (; bytes; bytes--) {
+			unsigned w = zx_wait(t, 1);
+
+			t += ZX_CPU_ACCESS + w;
+			extra += w;
+			zx8301_wait_total += w;
+		}
+		zx_bus_t = t;
+	}
+	ql_cycles += extra;
+}
+
+void zx8301_wide_insn(uint64_t t0, uint32_t pc_addr, unsigned op, unsigned extra)
+{
+	const uint8_t *tok;
+	unsigned words = 0;
+
+	zx_bus_t = t0;
+	if (zx_bus_of(pc_addr, 0) == ZX_BUS_WIDE)
+		return;
+	for (tok = cyc_bus_tok + cyc_bus_order((uint16_t)op, extra); *tok; tok++)
+		words += *tok == CYC_TK_P || *tok == CYC_TK_PT;
+	ql_cycles += zx_narrow_extra(2 * words);
 }

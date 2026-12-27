@@ -21,8 +21,20 @@ extern "C" {
 #define ZX_RAM_BASE          0x20000
 #define ZX_RAM_SIZE          0x20000
 
-/* Contention active in the current frame (check before calling the hooks) */
+/* Contention active in the current frame (check before calling the hooks).
+ * Only with a 68008 */
 extern int zx_contention;
+
+/* The same for the hooks of a CPU with a wide bus (zx8301_wide_...) */
+extern int zx_wide;
+/* Its areas, see zx8301.c */
+#define ZX_WIDE_ROM_END      0x0C000    /* up to here the ROM, on the wide bus */
+#define ZX_WRITE_RAM_END     0x30000    /* RAM whose writes go to the 8 bit bus */
+
+/* cpu: 68008 (the original QL), 68000 (16 bit bus, 16 MHz) or 68020 (32 bit
+ * bus, 25 MHz). SPEED multiplies the clock of the CPU: SPEED = 2 with a 68020
+ * is a 50 MHz one */
+void     zx8301_set_cpu(int cpu);
 
 /* ntsc: 0 = PAL (50 Hz, 312 lines), 1 = NTSC (60 Hz, 262 lines)
  * vsync_lines: lines from the frame interrupt to the first visible line
@@ -37,7 +49,7 @@ extern const int zx8301_fetch_px;
 /* Cycles of a number of pixel clocks, for a frame of frame_len cycles */
 uint64_t zx8301_px_cycles(uint64_t frame_len, uint64_t px);       /* lines from VSYNC to line 0 */
 /* Cycles per speed unit: speed = SPEED * 20 units per frame, so SPEED = 1
- * gives ZX_CPU_HZ / hz cycles per frame (7.5 MHz). */
+ * gives ZX_CPU_HZ / hz cycles per frame with a 68008 (7.5 MHz). */
 unsigned zx8301_speed_unit(void);
 /* Frame length: native (whole lines at 7.5 MHz) and at a given speed */
 unsigned zx8301_frame_cycles(void);
@@ -65,6 +77,11 @@ int      zx8301_irq_in_time(uint64_t ipl);
 /* Data access of 'bytes' bytes; 'wait': to the internal RAM or the
  * peripheral registers (waits for the ZX8301) */
 void     zx8301_data(int wait, unsigned bytes, int is_write);
+
+/* With a wide bus: the start of an instruction, as zx8301_insn(), and a data
+ * access of 'bytes' bytes at addr */
+void     zx8301_wide_insn(uint64_t t0, uint32_t pc_addr, unsigned op, unsigned extra);
+void     zx8301_wide_data(uint32_t addr, unsigned bytes, int is_write);
 
 static inline int zx8301_is_ram(uint32_t addr)
 {

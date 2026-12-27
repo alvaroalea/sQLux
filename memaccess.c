@@ -107,6 +107,22 @@ static inline int is_qimsi(uint32_t addr)
 	return qimsi_mapped && addr >= QIMSI_REG_BASE && addr < QIMSI_REG_END;
 }
 
+/* The functions from here to WriteLong() are the accesses themselves. The
+ * public ones, after them, add the cost of the bus of the area with a 68000 or
+ * 68020: only once, as an access to registers is split in smaller ones. */
+#define ReadByte   mem_read_byte
+#define ReadWord   mem_read_word
+#define ReadLong   mem_read_long
+#define WriteByte  mem_write_byte
+#define WriteWord  mem_write_word
+#define WriteLong  mem_write_long
+static rw8 ReadByte(aw32 addr);
+static rw16 ReadWord(aw32 addr);
+static rw32 ReadLong(aw32 addr);
+static void WriteByte(aw32 addr, aw8 d);
+static void WriteWord(aw32 addr, aw16 d);
+static void WriteLong(aw32 addr, aw32 d);
+
 rw8 ReadByte(aw32 addr)
 {
 	addr &= ADDR_MASK;
@@ -445,6 +461,55 @@ void WriteLong(aw32 addr, aw32 d)
 		WL((Ptr)memBase + addr, d);
 		SCREEN_WRITE(addr, 4);
 	}
+}
+
+#undef ReadByte
+#undef ReadWord
+#undef ReadLong
+#undef WriteByte
+#undef WriteWord
+#undef WriteLong
+
+rw8 ReadByte(aw32 addr)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 1, 0);
+	return mem_read_byte(addr);
+}
+
+rw16 ReadWord(aw32 addr)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 2, 0);
+	return mem_read_word(addr);
+}
+
+rw32 ReadLong(aw32 addr)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 4, 0);
+	return mem_read_long(addr);
+}
+
+void WriteByte(aw32 addr, aw8 d)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 1, 1);
+	mem_write_byte(addr, d);
+}
+
+void WriteWord(aw32 addr, aw16 d)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 2, 1);
+	mem_write_word(addr, d);
+}
+
+void WriteLong(aw32 addr, aw32 d)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 4, 1);
+	mem_write_long(addr, d);
 }
 
 /*############################################################*/

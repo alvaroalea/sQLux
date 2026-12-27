@@ -538,7 +538,7 @@ KBD = DE
 ```
 
 `SPEED`
-Sets the execution speed of the emulator. Useful when running software that was written for an original QL. A value of 1 runs the CPU at the 7.5 MHz clock of an original QL, charging each instruction its real cycle cost (see `CPU_TIMING`). Larger values map to multiples of the original QL speed. Specified as a floating point number, so small adjustments can be made if required. Defaults to 0.0 (maximum speed). When running at original speed a faster start-up is achieved by using the JS ROM and setting FAST_START to 1.
+Sets the execution speed of the emulator. Useful when running software that was written for an original QL. A value of 1 runs the CPU at the 7.5 MHz clock of an original QL, charging each instruction its real cycle cost (see `CPU_TIMING`). Larger values map to multiples of the original QL speed. With `CPU_TIMING` set to 68000 or 68020 the value is multiplied by the clock of that CPU, so `SPEED = 1` is a 16 MHz 68000 or a 25 MHz 68020, and `SPEED = 2` with a 68020 is a 50 MHz one. Specified as a floating point number, so small adjustments can be made if required. Defaults to 0.0 (maximum speed). When running at original speed a faster start-up is achieved by using the JS ROM and setting FAST_START to 1.
 
 The frame interrupt always follows the real video signal: 50 Hz with PAL or 60 Hz with NTSC (see `NTSC`), whatever the speed. Within each frame the beam position is obtained by counting emulated clock cycles from the vertical sync, and the ZX8301 memory contention and the line by line screen capture follow it. The microdrive tape also follows the emulated clock, so at `SPEED = 2` it runs twice as fast.
 
@@ -547,14 +547,24 @@ SPEED = 1.5
 ```
 
 `CPU_TIMING`
-Selects the instruction timing model used to count CPU cycles. `68008` (the default) is the original QL CPU, with its 8 bit data bus: every word access costs two bus cycles. `68000` uses the timings of a 68000 with a 16 bit bus, which executes the same code roughly 1.5 to 2 times faster at the same clock, and is useful for software written for faster QL compatible hardware. The rest of the machine (microdrive, frame interrupt, screen) keeps the timing of the original QL.
+Selects the instruction timing model used to count CPU cycles. `68008` (the default) is the original QL CPU, with its 8 bit data bus: every word access costs two bus cycles. `68000` uses the timings of a 68000 with a 16 bit bus, which executes the same code roughly 1.5 to 2 times faster at the same clock, and is useful for software written for faster QL compatible hardware. `68020` uses a 32 bit bus: a long word is one bus access and the program is read two words at a time (the internal cycles are those of the 68000, with no cache or pipeline). The rest of the machine (microdrive, frame interrupt, screen) keeps the timing of the original QL.
+
+With `68000` and `68020` the CPU behaves as on a QL with an accelerator card (Gold Card style). At `SPEED = 1` the clock is 16 MHz for the 68000 and 25 MHz for the 68020, and `SPEED` multiplies it. Part of the memory is still on the 8 bit bus of the QL, where each byte costs a 4 cycle access of the CPU:
+
+| Addresses | Contents | Read | Write |
+|---|---|---|---|
+| 0K-48K | system ROM | 16/32 bits | 16/32 bits |
+| 48K-128K | ROM port, ROM and I/O of the cards, I/O of the QL | 8 bits | 8 bits |
+| 128K-192K | screens and system variables | 16/32 bits | 8 bits, with contention (see `ZX8301_CONTENTION`) |
+| 192K-RAMTOP | rest of the RAM | 16/32 bits | 16/32 bits |
+| from RAMTOP | other cards | 8 bits | 8 bits |
 
 ```
 CPU_TIMING = 68000
 ```
 
 `ZX8301_CONTENTION`
-Emulates the wait states the ZX8301 inserts in CPU accesses to the internal 128K of RAM. Each line is divided into 40 slots of 12 cycles, of which the ZX8301 keeps 32 busy in the visible lines and 8 in the other lines (DRAM refresh), measured on a real QL by timing a copy loop line by line through the frame, and the CPU can only start a RAM access at the beginning of a busy slot. Writes to RAM and to the peripheral registers always get at least one wait state. ROM, reads from the peripheral registers and expansion RAM are not affected. The slots last the same real time at any speed, so at other speeds they last more or fewer cycles of the CPU. It is not applied at unlimited speed (`SPEED = 0`) or with `CPU_TIMING = 68000`. The slot mechanism follows the `ql_timing` module of the MiSTer QL core by Marcel Kilgus and Daniele Terdina. Enabled by default (1); set to 0 to disable.
+Emulates the wait states the ZX8301 inserts in CPU accesses to the internal 128K of RAM. Each line is divided into 40 slots of 12 cycles, of which the ZX8301 keeps 32 busy in the visible lines and 8 in the other lines (DRAM refresh), measured on a real QL by timing a copy loop line by line through the frame, and the CPU can only start a RAM access at the beginning of a busy slot. Writes to RAM and to the peripheral registers always get at least one wait state. ROM, reads from the peripheral registers and expansion RAM are not affected. The slots last the same real time at any speed, so at other speeds they last more or fewer cycles of the CPU. It is not applied at unlimited speed (`SPEED = 0`). With `CPU_TIMING = 68000` or `68020` only the writes to the first 64K of RAM wait for the ZX8301 (see the table in `CPU_TIMING`). The slot mechanism follows the `ql_timing` module of the MiSTer QL core by Marcel Kilgus and Daniele Terdina. Enabled by default (1); set to 0 to disable.
 
 ```
 ZX8301_CONTENTION = 0
