@@ -7,7 +7,7 @@
 #include "memaccess.h"
 #include "general.h"
 #include "QL_screen.h"
-#include "SDL2screen.h"
+#include "SDL3screen.h"
 #include "qsound.h"
 #include "qimsi.h"
 #include "qimi.h"
@@ -35,22 +35,21 @@ static void address_error(aw32 addr, int is_write)
 /* ZX8301 contention on the internal RAM (see zx8301.c) */
 #define ZX_CONTEND(addr, n, w)                                                 \
 	do {                                                                   \
-		if (zx_contention && zx8301_is_ram(addr))                      \
-			zx8301_ram((n), (w));                                  \
+		if (zx_contention)                                             \
+			zx8301_data(zx8301_is_ram(addr), (n), (w));            \
 	} while (0)
 
-/* Reads of the peripheral registers ($18000-$1BFFF) wait for the ZX8301 as
- * the internal RAM does: on a real QL a loop reading $18021 is slower on
- * the visible lines than on the border ones, by as much as a RAM access.
- * Writes do not: with them the link with the IPC (writes to $18003) is
- * slower than on a real QL. */
+/* Accesses to the peripheral registers ($18000-$1BFFF) wait for the ZX8301
+ * as the internal RAM does: on a real QL a loop reading $18021 is slower on
+ * the visible lines than on the border ones, by as much as a RAM access,
+ * and a write always gets at least one wait state, as a RAM write does. */
 #define ZX_CONTEND_IO(n, w)                                                    \
 	do {                                                                   \
 		if (zx_contention)                                             \
-			zx8301_io((n), (w));                                   \
+			zx8301_data(1, (n), (w));                              \
 	} while (0)
 
-/* Screen capture: the line the beam is scanning (SDL2screen.c) */
+/* Screen capture: the line the beam is scanning (SDL3screen.c) */
 extern uint32_t snap_hot_lo, snap_hot_hi;
 void QLSDLScreenWrite(uint32_t addr, unsigned n);
 #define SCREEN_WRITE(addr, n)                                                  \
@@ -107,6 +106,22 @@ static inline int is_qimsi(uint32_t addr)
 {
 	return qimsi_mapped && addr >= QIMSI_REG_BASE && addr < QIMSI_REG_END;
 }
+
+/* The functions from here to WriteLong() are the accesses themselves. The
+ * public ones, after them, add the cost of the bus of the area with a 68000 or
+ * 68020: only once, as an access to registers is split in smaller ones. */
+#define ReadByte   mem_read_byte
+#define ReadWord   mem_read_word
+#define ReadLong   mem_read_long
+#define WriteByte  mem_write_byte
+#define WriteWord  mem_write_word
+#define WriteLong  mem_write_long
+static rw8 ReadByte(aw32 addr);
+static rw16 ReadWord(aw32 addr);
+static rw32 ReadLong(aw32 addr);
+static void WriteByte(aw32 addr, aw8 d);
+static void WriteWord(aw32 addr, aw16 d);
+static void WriteLong(aw32 addr, aw32 d);
 
 rw8 ReadByte(aw32 addr)
 {
@@ -311,6 +326,7 @@ void WriteByte(aw32 addr, aw8 d)
 	}
 
 	if (addr == 0x00018063) {
+		ZX_CONTEND_IO(1, 1);
 		WriteHWByte(addr, d);
 		*((w8 *)memBase + addr) = d;
 		return;
@@ -445,6 +461,55 @@ void WriteLong(aw32 addr, aw32 d)
 		WL((Ptr)memBase + addr, d);
 		SCREEN_WRITE(addr, 4);
 	}
+}
+
+#undef ReadByte
+#undef ReadWord
+#undef ReadLong
+#undef WriteByte
+#undef WriteWord
+#undef WriteLong
+
+rw8 ReadByte(aw32 addr)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 1, 0);
+	return mem_read_byte(addr);
+}
+
+rw16 ReadWord(aw32 addr)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 2, 0);
+	return mem_read_word(addr);
+}
+
+rw32 ReadLong(aw32 addr)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 4, 0);
+	return mem_read_long(addr);
+}
+
+void WriteByte(aw32 addr, aw8 d)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 1, 1);
+	mem_write_byte(addr, d);
+}
+
+void WriteWord(aw32 addr, aw16 d)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 2, 1);
+	mem_write_word(addr, d);
+}
+
+void WriteLong(aw32 addr, aw32 d)
+{
+	if (zx_wide)
+		zx8301_wide_data(addr, 4, 1);
+	mem_write_long(addr, d);
 }
 
 /*############################################################*/

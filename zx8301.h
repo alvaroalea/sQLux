@@ -21,30 +21,20 @@ extern "C" {
 #define ZX_RAM_BASE          0x20000
 #define ZX_RAM_SIZE          0x20000
 
-/* Bytes of the internal RAM, from ZX_RAM_BASE, on the 8 bit bus of the QL:
- * all of them (128K) with the 68008, the first 64K with a 68000 or 68020 (the
- * rest of the RAM and the ROM are on the wide bus of the CPU) */
-#define ZX_SLOW_RAM_FAST_CPU 0x10000
-
-/* Timing hooks active in the current frame (check before calling them) */
+/* Contention active in the current frame (check before calling the hooks).
+ * Only with a 68008 */
 extern int zx_contention;
-/* Size of the RAM region that the hooks take care of (see above) */
-extern uint32_t zx_ram_span;
 
-/*
- * CPU model: 68008 (the original QL, default), 68000 (16 bit bus, 16 MHz) or
- * 68020 (32 bit bus, 25 MHz). Call before zx8301_init().
- *  - 68008: contention of the ZX8301 on every access to the 128K of RAM.
- *  - 68000/68020: only writes to the first 64K of RAM wait for the ZX8301
- *    (if contention is enabled). Those 64K, and the I/O area, are on the 8 bit
- *    bus of the QL, so their accesses cost one 4 cycle access per byte; the
- *    rest of the RAM and the ROM have no contention and use the wide bus.
- * The clock is a multiple of the SPEED option, see zx8301_cpu_mult().
- */
+/* The same for the hooks of a CPU with a wide bus (zx8301_wide_...) */
+extern int zx_wide;
+/* Its areas, see zx8301.c */
+#define ZX_WIDE_ROM_END      0x0C000    /* up to here the ROM, on the wide bus */
+#define ZX_WRITE_RAM_END     0x30000    /* RAM whose writes go to the 8 bit bus */
+
+/* cpu: 68008 (the original QL), 68000 (16 bit bus, 16 MHz) or 68020 (32 bit
+ * bus, 25 MHz). SPEED multiplies the clock of the CPU: SPEED = 2 with a 68020
+ * is a 50 MHz one */
 void     zx8301_set_cpu(int cpu);
-/* Clock of the CPU in units of the 7.5 MHz of a QL (1, 2 or 8), by which
- * SPEED is multiplied: SPEED = 2 with a 68020 is a 50 MHz CPU */
-unsigned zx8301_cpu_mult(void);
 
 /* ntsc: 0 = PAL (50 Hz, 312 lines), 1 = NTSC (60 Hz, 262 lines)
  * vsync_lines: lines from the frame interrupt to the first visible line
@@ -59,7 +49,7 @@ extern const int zx8301_fetch_px;
 /* Cycles of a number of pixel clocks, for a frame of frame_len cycles */
 uint64_t zx8301_px_cycles(uint64_t frame_len, uint64_t px);       /* lines from VSYNC to line 0 */
 /* Cycles per speed unit: speed = SPEED * 20 units per frame, so SPEED = 1
- * gives ZX_CPU_HZ / hz cycles per frame (7.5 MHz). */
+ * gives ZX_CPU_HZ / hz cycles per frame with a 68008 (7.5 MHz). */
 unsigned zx8301_speed_unit(void);
 /* Frame length: native (whole lines at 7.5 MHz) and at a given speed */
 unsigned zx8301_frame_cycles(void);
@@ -74,16 +64,28 @@ uint64_t zx8301_line_time(uint64_t frame_start, uint64_t frame_len,
 /* Vertical sync: a frame starts at cycle 'now'. speed as in unixstuff.c */
 void     zx8301_frame(uint64_t now, int speed);
 
-/* Start of an instruction: bus time and program fetch from RAM */
-void     zx8301_insn(uint64_t t0, uint32_t pc_addr, unsigned prog_words);
-/* Data access of 'bytes' bytes to the internal RAM */
-void     zx8301_ram(unsigned bytes, int is_write);
-/* Access of 'bytes' bytes to the peripheral registers */
-void     zx8301_io(unsigned bytes, int is_write);
+/* Start of the instruction 'op' at cycle t0 and address pc_addr ('extra':
+ * its dynamic cost, see cyc_bus_order()), and its end with the address of
+ * the next one */
+void     zx8301_insn(uint64_t t0, uint32_t pc_addr, unsigned op, unsigned extra);
+void     zx8301_insn_end(uint32_t next_pc);
+/* An interrupt accepted at cycle t0, ended by zx8301_insn_end() */
+void     zx8301_irq(uint64_t t0);
+/* After an instruction: does the 68000 take an interrupt requested at cycle
+ * ipl now, or only after the next instruction? */
+int      zx8301_irq_in_time(uint64_t ipl);
+/* Data access of 'bytes' bytes; 'wait': to the internal RAM or the
+ * peripheral registers (waits for the ZX8301) */
+void     zx8301_data(int wait, unsigned bytes, int is_write);
+
+/* With a wide bus: the start of an instruction, as zx8301_insn(), and a data
+ * access of 'bytes' bytes at addr */
+void     zx8301_wide_insn(uint64_t t0, uint32_t pc_addr, unsigned op, unsigned extra);
+void     zx8301_wide_data(uint32_t addr, unsigned bytes, int is_write);
 
 static inline int zx8301_is_ram(uint32_t addr)
 {
-	return (uint32_t)(addr - ZX_RAM_BASE) < zx_ram_span;
+	return (uint32_t)(addr - ZX_RAM_BASE) < ZX_RAM_SIZE;
 }
 
 #ifdef __cplusplus

@@ -1,4 +1,4 @@
-#include <SDL_endian.h>
+#include <SDL3/SDL_endian.h>
 #include <stdint.h>
 
 #ifndef QL68000_H
@@ -256,38 +256,38 @@ extern char * oldscr;
 
 static inline ruw16 q2hw(uw16 val)
 {
-  return SDL_SwapBE16(val);
+  return SDL_Swap16BE(val);
 }
 static inline ruw32 q2hl(uw32 val)
 {
-	return SDL_SwapBE32(val);
+	return SDL_Swap32BE(val);
 }
 static inline ruw16 h2qw(uw16 v)
 {
-	return SDL_SwapBE16(v);
+	return SDL_Swap16BE(v);
 }
 static inline ruw32 h2ql(uw32 v)
 {
-	return SDL_SwapBE32(v);
+	return SDL_Swap32BE(v);
 }
 
 static inline ruw16 _rw_(uw16 *s)
 {
-	return SDL_SwapBE16(*s);
+	return SDL_Swap16BE(*s);
 }
 static inline ruw32 _rl_(uw32 *s)
 {
-	return SDL_SwapBE32(*s);
+	return SDL_Swap32BE(*s);
 }
 
 static inline void _ww_(uw16 *d, uw16 v)
 {
-	*d = SDL_SwapBE16(v);
+	*d = SDL_Swap16BE(v);
 }
 
 static inline void _wl_(uw32 *d, uw32 v)
 {
-	*d = SDL_SwapBE32(v);
+	*d = SDL_Swap32BE(v);
 }
 
 #ifndef RW
@@ -321,28 +321,29 @@ static inline void _wl_(uw32 *d, uw32 v)
 #define MSB_L  3
 #endif
 
-#ifdef HUGE_POINTER
-void static inline SET_POINTER(w32*_addr_,void *_val_)
+void static inline SET_POINTER(w32 *_addr_, void *_val_)
 {
-	uint32_t val1 = ((uintptr_t)_val_) >> 32;
-	uint32_t val2 = ((uintptr_t)_val_) & 0xFFFFFFFF;
+	if (sizeof(uintptr_t) > 4) {
+		uint32_t val1 = ((uintptr_t)_val_) >> 32;
+		uint32_t val2 = ((uintptr_t)_val_) & 0xFFFFFFFF;
 
-	WL(_addr_,val1);
-	WL(_addr_+4,val2);
+		WL(_addr_, val1);
+		WL(_addr_ + 4, val2);
+	} else {
+		WL(_addr_, (uintptr_t)_val_);
+	}
 }
-static inline void *GET_POINTER(w32* _addr_)
+static inline void *GET_POINTER(w32 *_addr_)
 {
-	uintptr_t val=((((uintptr_t)RL(_addr_))<<32 ) | (uint32_t)RL(_addr_+4));
+	if (sizeof(uintptr_t) > 4) {
+		uintptr_t val = ((((uintptr_t)RL(_addr_)) << 32) |
+				 (uint32_t)RL(_addr_ + 4));
 
-	return (void *)val;
+		return (void *)val;
+	} else {
+		return (void *)(uintptr_t)RL(_addr_);
+	}
 }
-#else
-#define SET_POINTER(_addr_,_val_)  (WL(_addr_,(w32)_val_))
-#define GET_POINTER(_addr_)  ((void *)RL(_addr_))
-#endif
-
-
-
 
 extern void QLtrap(int ,int ,int );
 extern void QLvector(int , int );

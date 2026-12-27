@@ -4,23 +4,29 @@
  * SPDX: Zlib
  */
 
-#include "GPUshaders.h" // Needs to be before math.h
 #include <inttypes.h>
 #include <math.h>
-#include <SDL.h>
+#include <SDL3/SDL.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "debug.h"
+#include "emulator_logging.h"
 #include "emulator_options.h"
 #include "QL_hardware.h"
 #include "QL68000.h"
-#include "SDL2screen.h"
+#include "SDL3screen.h"
+#include "SDL3shader.h"
 #include "qlkeys.h"
 #include "qlmouse.h"
 #include "QL_screen.h"
 #include "unixstuff.h"
 #include "QL_sound.h"
+
+#ifdef SQLUX_MCP_BRIDGE
+#include "mcp_bridge.h"
+#endif
 
 #define SWAP_SHIFT 0x100
 #define SWAP_CNTRL 0x200
@@ -32,21 +38,19 @@ static uint32_t ql_windowid = 0;
 static SDL_Surface *ql_screen = NULL;
 static SDL_Renderer *ql_renderer = NULL;
 static SDL_Texture *ql_texture = NULL;
-static SDL_Rect dest_rect;
-static SDL_TimerID fiftyhz_timer;
+static SDL_FRect dest_rect;
 static bool renderer_idle = true;
 static const char *sdl_video_driver;
 static char sdl_win_name[128];
 bool ql_fullscreen = false;
 double ql_screen_ratio = 1.0;
 
-extern volatile bool is_display_blank;		// Boolean to handle bit 1 of port $18063
+extern volatile bool is_display_blank; // Boolean to handle bit 1 of port $18063
 
-SDL_atomic_t doPoll;
-bool shaders_selected = false;
+SDL_AtomicInt doPoll;
 
-SDL_sem *sem50Hz = NULL;
-extern SDL_atomic_t speed_toggle_request;   // unixstuff.c (F10)
+SDL_Semaphore *sem50Hz = NULL;
+extern SDL_AtomicInt speed_toggle_request;   // unixstuff.c (F10)
 extern void emulatorRequestReset(void);     // unixstuff.c (F12)
 
 /* =============================================================== */
@@ -95,7 +99,9 @@ static bool snap_active = false;       // a frame capture is in progress
 static uint64_t snap_base = 0;         // cycle of the frame interrupt
 static uint64_t snap_frame_len = 0;    // cycles per frame (0 = unlimited speed)
 static bool snapshot_blank = false;
-static int snapshot_mode = 4;
+// Mode 8 flash: the ZX8301 changes it every 16 frames
+static unsigned snap_frames = 0;       // frames started
+static bool snap_flash[2] = { false, false }; // flash phase of each buffer
 
 static uint64_t snap_time_for_line(int line)
 {
@@ -190,15 +196,14 @@ static void snap_present(void)
 	for (int i = 0; i < snap_lines && all_blank; i++)
 		all_blank = snap_blank[snap_back][i] != 0;
 	snapshot_blank = all_blank;
-	snapshot_mode = display_mode;
 	snap_front = snap_back;
 	snap_back ^= 1;
 	snap_active = false;
 
 	if (renderer_idle) {
 		SDL_Event event;
-		event.type = SDL_USEREVENT;
-		event.user.type = SDL_USEREVENT;
+		event.type = SDL_EVENT_USER;
+		event.user.type = SDL_EVENT_USER;
 		event.user.code = USER_CODE_SCREENREFRESH;
 		event.user.data1 = NULL;
 		event.user.data2 = NULL;
@@ -225,6 +230,7 @@ void QLSDLFrameStart(uint64_t now, uint64_t frame_len)
 
 	snap_line = 0;
 	snap_active = true;
+	snap_flash[snap_back] = (++snap_frames & BIT(4)) != 0;
 	snap_base = now;
 	snap_frame_len = frame_len;
 	ql_snapshot_at = snap_time_for_line(0);
@@ -524,6 +530,18 @@ static const struct {
 	"\000\000\377\000\000\000\377\000\000\000\377",
 };
 
+struct aspect {
+	int x;
+	int y;
+};
+
+const struct aspect aspects[] = {
+	{ 1024, 512 }, // mode 4 square pixels
+	{ 1024, 768 }, // approx aspect for QL with integer scaling
+	{ 1024, 694 }, // approx aspect for QL with non integer scaling
+	{ 1024, 1024 }, // mode 8 square pixels
+};
+
 #ifndef SDL_JOYSTICK_DISABLED
 typedef struct {
 	SDL_Joystick *sdl_id; // Assigned SDL handle
@@ -539,7 +557,8 @@ static joy_data joy[2] = { { NULL, -1, 0, 1 }, { NULL, -1, 0, 1 } };
 #endif
 
 static bool QLSDLCreateDisplay(int w, int h, int ly, uint32_t *id,
-			       const char *name, uint32_t sdl_window_mode);
+			       const char *name,
+			       SDL_WindowFlags sdl_window_mode);
 static void QLSDLUpdateScreen();
 static void QLSDLUpdatePixelBuffer();
 
@@ -570,12 +589,12 @@ int Pulse50Thread(void *ptr) {
 
         // VSYNC EDGE (ULA Line 271): Triggers CPU interrupt
         if (Now >= next_frame) {
-            SDL_AtomicSet(&doPoll, 1);
+            SDL_SetAtomicInt(&doPoll, 1);
             schedCount = 0;
 
             if (sem50Hz) {
-                if (!SDL_SemValue(sem50Hz)) {
-                    SDL_SemPost(sem50Hz);
+                if (!SDL_GetSemaphoreValue(sem50Hz)) {
+                    SDL_SignalSemaphore(sem50Hz);
                 }
             }
 
@@ -608,232 +627,187 @@ int Pulse50Thread(void *ptr) {
     return 0;
 }
 
-
-
-void QLSDLScreen(void)
+int QLSDLScreen(void)
 {
-	SDL_DisplayMode sdl_mode;
-	uint32_t sdl_window_mode;
-	int i, w, h;
-	double ay;
 	const char *sysrom = emulatorOptionString("sysrom");
-	const char *win_size, *shader_str;
+	SDL_Rect emulatorDestRect;
+	SDL_WindowFlags win_flags = SDL_WINDOW_RESIZABLE;
+	const char *win_size = emulatorOptionString("win_size");
+	int xRes, yRes, w, h;
+	bool shader = true;
 
-	snprintf(sdl_win_name, 128, "sQLux - %s, %dK", sysrom, RTOP / 1024);
+	SDL_snprintf(sdl_win_name, 128, "sQLux - %s, %dK", sysrom, RTOP / 1024);
 
-	Uint32 flags = SDL_INIT_VIDEO | SDL_INIT_TIMER;
-#ifndef SDL_JOYSTICK_DISABLED
-	flags |= SDL_INIT_JOYSTICK;
-#endif
-	if (SDL_Init(flags) < 0) {
-		printf("SDL_Init Error: %s\n", SDL_GetError());
-		exit(-1);
+	int aspect = emulatorOptionInt("fixaspect");
+	if (aspect > 3) {
+		SDL_LogError(EMU_LOG_SCREEN, "Invalid FIXASPECT %d", aspect);
+		return 1;
 	}
 
-	sdl_video_driver = SDL_GetCurrentVideoDriver();
-	SDL_GetCurrentDisplayMode(0, &sdl_mode);
-
-	if (V1)
-		printf("Video Driver %s xres %d yres %d\n", sdl_video_driver,
-		       sdl_mode.w, sdl_mode.h);
-
-	/* only allow fixaspect on QL screen modes */
-	if (qlscreen.xres != 512 || qlscreen.yres != 256) {
-		ql_screen_ratio = 1.0;
-	} else {
-		/* Fix the aspect ratio to more like real hardware
-	   Note 1.355 is the ratio used in QL Roms (see Minerva disassembly) */
-		int aspect = emulatorOptionInt("fixaspect");
-		if (aspect == 1) {
-			ql_screen_ratio = (3.0 / 2.0);
-		} else if (aspect == 2) {
-			ql_screen_ratio = 1.355;
-		} else if (aspect == 3) {
-			ql_screen_ratio = 2.0;
-		} else {
-			ql_screen_ratio = 1.0;
+	if (qlscreen.xres > 512 || qlscreen.yres > 256) {
+		if (aspect != 0) {
+			SDL_LogWarn(
+				EMU_LOG_SCREEN,
+				"extended screen active fixaspect disabled");
 		}
+
+		aspect = 0;
+
+		xRes = qlscreen.xres;
+		yRes = qlscreen.yres;
+	} else {
+		xRes = aspects[aspect].x;
+		yRes = aspects[aspect].y;
 	}
 
-	/* Ensure width and height are always initialised to sane values */
-	ay = (double)(qlscreen.yres * ql_screen_ratio);
+	dest_rect.x = dest_rect.y = 0;
+	dest_rect.w = xRes;
+	dest_rect.h = yRes;
+
+	/* 1x is one window pixel per QL pixel across, as with SDL2 */
 	w = qlscreen.xres;
-	h = (int)lrint(ay);
+	h = yRes * qlscreen.xres / xRes;
+	if (!strcmp("2x", win_size)) {
+		w *= 2;
+		h *= 2;
+	} else if (!strcmp("3x", win_size)) {
+		w *= 3;
+		h *= 3;
+	} else if (!strcmp("max", win_size)) {
+		win_flags |= SDL_WINDOW_MAXIMIZED;
+	} else if (!strcmp("full", win_size)) {
+		win_flags |= SDL_WINDOW_FULLSCREEN;
+		ql_fullscreen = true;
+	}
+
+	ql_window = SDL_CreateWindow(sdl_win_name, w, h, win_flags);
+
+	if (ql_window == NULL) {
+		SDL_LogError(EMU_LOG_SCREEN, "Failed to Create Window %s\n",
+			     SDL_GetError());
+		return 1;
+	}
+	ql_windowid = SDL_GetWindowID(ql_window);
 
 	/* Initialize keyboard table (doesn't belong here, but was convenient...) */
 	setKeyboardLayout();
 
-	if (sdl_video_driver != NULL &&
-		    (strcmp(sdl_video_driver, "x11") == 0) ||
-	    (strcmp(sdl_video_driver, "cocoa") == 0) ||
-	    (strcmp(sdl_video_driver, "windows") == 0) ||
-	    (strcmp(sdl_video_driver, "emscripten") == 0) ||
-	    (strcmp(sdl_video_driver, "wayland") == 0) && sdl_mode.w >= 800 &&
-		    sdl_mode.h >= 600) {
-		sdl_window_mode = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
-
-		win_size = emulatorOptionString("win_size");
-		if (!strcmp("2x", win_size)) {
-			w = qlscreen.xres * 2;
-			h = lrint(ay * 2.0);
-		} else if (!strcmp("3x", win_size)) {
-			w = qlscreen.xres * 3;
-			h = lrint(ay * 3.0);
-		} else if (!strcmp("max", win_size)) {
-			sdl_window_mode |= SDL_WINDOW_MAXIMIZED;
-		} else if (!strcmp("full", win_size)) {
-			sdl_window_mode |= SDL_WINDOW_FULLSCREEN_DESKTOP;
-			ql_fullscreen = true;
-		}
-	} else {
-		sdl_window_mode = SDL_WINDOW_FULLSCREEN_DESKTOP;
+	ql_renderer = QLShaderCreateRenderer(ql_window,
+					     emulatorOptionInt("shader"));
+	if (ql_renderer == NULL) {
+		ql_renderer = SDL_CreateRenderer(ql_window, NULL);
+		shader = false;
+	}
+	if (ql_renderer == NULL) {
+		/* The dummy video driver (headless MCP use) has no GPU */
+		ql_renderer = SDL_CreateRenderer(ql_window,
+						 SDL_SOFTWARE_RENDERER);
+		shader = false;
 	}
 
-	int shader = 0;
-#ifdef ENABLE_SHADERS
-	shader = emulatorOptionInt("shader");
-	if (shader != 0) {
-		shaders_selected = true;
-	}
-#endif
-
-	bool created = false;
-	if (shaders_selected) {
-		shader_str = emulatorOptionString("shader_file");
-		created = QLGPUCreateDisplay(w, h, (int)lrint(ay), &ql_windowid,
-					     sdl_win_name, sdl_window_mode,
-					     shader, shader_str);
-	} else {
-		created = QLSDLCreateDisplay(w, h, (int)lrint(ay), &ql_windowid,
-					     sdl_win_name, sdl_window_mode);
+	if (ql_renderer == NULL) {
+		SDL_LogError(EMU_LOG_SCREEN, "Failed to Create Renderer %s\n",
+			     SDL_GetError());
+		return 1;
 	}
 
-	if (!created) {
-		printf("Window creation failed\n");
-		exit(-1);
-	}
+	SDL_SetRenderVSync(ql_renderer, 1);
+	SDL_SetRenderLogicalPresentation(ql_renderer, xRes, yRes,
+					 SDL_LOGICAL_PRESENTATION_LETTERBOX);
 
-	SDL_SetHint(SDL_HINT_GRAB_KEYBOARD, "1");
-	SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+	SDL_RenderClear(ql_renderer);
+	SDL_RenderPresent(ql_renderer);
 
-	QLSDLInitJoystick();
-
-	SDL_AtomicSet(&doPoll, 0);
-	sem50Hz = SDL_CreateSemaphore(0);
-
-	SDL_CreateThread(Pulse50Thread, "MetronomoQL", NULL);
-}
-
-static bool QLSDLCreateDisplay(int w, int h, int ly, uint32_t *id,
-			       const char *name, uint32_t sdl_window_mode)
-{
-	ql_window =
-		SDL_CreateWindow(name, SDL_WINDOWPOS_CENTERED,
-				 SDL_WINDOWPOS_CENTERED, w, h, sdl_window_mode);
-
-	if (ql_window == NULL) {
-		printf("SDL_CreateWindow Error: %s\n", SDL_GetError());
-		return false;
-	}
-
-	QLSDLCreateIcon(ql_window);
-	ql_windowid = SDL_GetWindowID(ql_window);
-
-	ql_renderer = SDL_CreateRenderer(ql_window, -1,
-					 SDL_RENDERER_ACCELERATED |
-						 SDL_RENDERER_PRESENTVSYNC);
-
-	SDL_RenderSetLogicalSize(ql_renderer, qlscreen.xres, ly);
-
-	dest_rect.x = dest_rect.y = 0;
-	dest_rect.w = qlscreen.xres;
-	dest_rect.h = ly;
-
-	if (emulatorOptionInt("filter"))
-		SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
-
-	ql_screen = SDL_CreateRGBSurfaceWithFormat(
-		0, qlscreen.xres, qlscreen.yres, 32, SDL_PIXELFORMAT_RGBA32);
+	ql_screen = SDL_CreateSurface(qlscreen.xres, qlscreen.yres,
+				      SDL_PIXELFORMAT_RGBA32);
 
 	if (ql_screen == NULL) {
-		printf("Error Creating Surface\n");
-		return false;
+		SDL_LogError(EMU_LOG_SCREEN, "Failed to Create Screen %s\n",
+			     SDL_GetError());
+		return 1;
 	}
 
 	ql_texture = SDL_CreateTexture(ql_renderer, SDL_PIXELFORMAT_RGBA32,
 				       SDL_TEXTUREACCESS_STREAMING,
-				       ql_screen->w, ql_screen->h);
+				       qlscreen.xres, qlscreen.yres);
 
 	if (ql_texture == NULL) {
-		printf("Error Creating texture\n");
-		return false;
+		SDL_LogError(EMU_LOG_SCREEN, "Failed to Create Texture %s\n",
+			     SDL_GetError());
+		return 1;
 	}
+
+	/* SDL3 filters by default; the CRT shader expects it */
+	if (!shader && !emulatorOptionInt("filter"))
+		SDL_SetTextureScaleMode(ql_texture, SDL_SCALEMODE_NEAREST);
+
 	QLSDLCreatePalette(ql_screen->format);
-	return true;
+	QLSDLCreateIcon(ql_window);
+	QLSDLInitJoystick();
+
+	SDL_SetAtomicInt(&doPoll, 0);
+	sem50Hz = SDL_CreateSemaphore(0);
+	SDL_CreateThread(Pulse50Thread, "MetronomoQL", NULL);
+
+	return 0;
 }
 
 void QLSDLCreateIcon(SDL_Window *window)
 {
 	SDL_Surface *icon;
-	uint32_t rmask, gmask, bmask, amask;
 
-#if SDL_BYTEORDER == SDL_BIG_ENDIAN
-	int shift = (sqluxlogo.bytes_per_pixel == 3) ? 8 : 0;
-	rmask = 0xff000000 >> shift;
-	gmask = 0x00ff0000 >> shift;
-	bmask = 0x0000ff00 >> shift;
-	amask = 0x000000ff >> shift;
-#else // little endian, like x86
-	rmask = 0x000000ff;
-	gmask = 0x0000ff00;
-	bmask = 0x00ff0000;
-	amask = (sqluxlogo.bytes_per_pixel == 3) ? 0 : 0xff000000;
-#endif
-	icon = SDL_CreateRGBSurfaceFrom(
-		(void *)sqluxlogo.pixel_data, sqluxlogo.width, sqluxlogo.height,
-		sqluxlogo.bytes_per_pixel * 8,
-		sqluxlogo.bytes_per_pixel * sqluxlogo.width, rmask, gmask,
-		bmask, amask);
+	/* The logo is stored as 32x32 RGBA bytes in memory order */
+	icon = SDL_CreateSurfaceFrom(
+		sqluxlogo.width, sqluxlogo.height, SDL_PIXELFORMAT_RGBA32,
+		(void *)sqluxlogo.pixel_data,
+		sqluxlogo.bytes_per_pixel * sqluxlogo.width);
 
 	SDL_SetWindowIcon(window, icon);
-	SDL_FreeSurface(icon);
+	SDL_DestroySurface(icon);
 }
 
-void QLSDLCreatePalette(const SDL_PixelFormat *format)
+static void create_palette(SDL_PixelFormat format, uint32_t *colors)
 {
+	const SDL_PixelFormatDetails *details =
+		SDL_GetPixelFormatDetails(format);
 	int option = emulatorOptionInt("palette");
 	for (int i = 0; i < 16; i++) {
 		if (option == 2) {
-			SDLcolors[i] = SDL_MapRGB(format, QLcolors_gray[i].r,
-						  QLcolors_gray[i].g,
-						  QLcolors_gray[i].b);
+			colors[i] =
+				SDL_MapRGB(details, NULL, QLcolors_gray[i].r,
+					   QLcolors_gray[i].g,
+					   QLcolors_gray[i].b);
 		} else if (option == 1) {
-			SDLcolors[i] = SDL_MapRGB(format, QLcolors_unsat[i].r,
-						  QLcolors_unsat[i].g,
-						  QLcolors_unsat[i].b);
+			colors[i] =
+				SDL_MapRGB(details, NULL, QLcolors_unsat[i].r,
+					   QLcolors_unsat[i].g,
+					   QLcolors_unsat[i].b);
 		} else {
-			SDLcolors[i] = SDL_MapRGB(format, QLcolors[i].r,
-						  QLcolors[i].g, QLcolors[i].b);
+			colors[i] = SDL_MapRGB(details, NULL, QLcolors[i].r,
+					       QLcolors[i].g, QLcolors[i].b);
 		}
 	}
 }
 
-// frame counter for flash
-static int curframe = 0;
+void QLSDLCreatePalette(SDL_PixelFormat format)
+{
+	create_palette(format, SDLcolors);
+}
 
 static void emulatorUpdatePixelBufferQL(uint32_t *pixelPtr32,
 					uint8_t *emulatorScreenPtr,
 					uint8_t *emulatorScreenPtrEnd,
 					const uint8_t *line_mode,
-					const uint8_t *line_blank)
+					const uint8_t *line_blank,
+					const uint32_t *colors, bool flash)
 {
 	int line = 0;
 
 	while (emulatorScreenPtr < emulatorScreenPtrEnd) {
 		// Each line is decoded with the mode it had when captured
 		uint8_t *lineEnd = emulatorScreenPtr + qlscreen.linel;
-		int mode = line_mode ? line_mode[line] : snapshot_mode;
-		bool blank = line_blank ? line_blank[line] != 0 : false;
+		int mode = line_mode[line];
+		bool blank = line_blank[line] != 0;
 	uint32_t flashbg = 0;
 	int flashon = 0;
 
@@ -845,7 +819,7 @@ static void emulatorUpdatePixelBufferQL(uint32_t *pixelPtr32,
 			while (emulatorScreenPtr < lineEnd) {
 				emulatorScreenPtr += 2;
 				for (int i = 0; i < 8; i++)
-					*pixelPtr32++ = SDLcolors[0];
+					*pixelPtr32++ = colors[0];
 			}
 			line++;
 			continue;
@@ -864,9 +838,9 @@ static void emulatorUpdatePixelBufferQL(uint32_t *pixelPtr32,
 				int color = ((p1 & 2) << 1) + ((p2 & 3));
 				int flashbit = (p1 & 1);
 
-				uint32_t x = SDLcolors[color];
+				uint32_t x = colors[color];
 
-				if ((curframe & BIT(5)) && flashon) {
+				if (flash && flashon) {
 					x = flashbg;
 				}
 
@@ -895,7 +869,7 @@ static void emulatorUpdatePixelBufferQL(uint32_t *pixelPtr32,
 				int color = ((p1 & 1) << 2) + ((p2 & 1) << 1) +
 					    ((p1 & 1) & (p2 & 1));
 
-				uint32_t x = SDLcolors[color];
+				uint32_t x = colors[color];
 
 				*pixelPtr32++ = x;
 			}
@@ -904,11 +878,27 @@ static void emulatorUpdatePixelBufferQL(uint32_t *pixelPtr32,
 	}
 		line++;
 	}
-
-	// frame counter for flash
-	curframe++;
-	curframe %= 64;
 }
+
+#ifdef SQLUX_MCP_BRIDGE
+int QLSDLCaptureRGBA(uint32_t *pixels)
+{
+	/* The emulation thread owns the buffers while it captures this frame. */
+	int front = snap_front;
+	if (front < 0)
+		return 0;
+
+	/* The screen surface is RGBA32, so use the same palette mapping. */
+	uint32_t colors[16];
+	create_palette(SDL_PIXELFORMAT_RGBA32, colors);
+
+	emulatorUpdatePixelBufferQL(pixels, snap_buf[front],
+				    snap_buf[front] + snap_buf_len,
+				    snap_mode[front], snap_blank[front],
+				    colors, snap_flash[front]);
+	return 1;
+}
+#endif
 
 static void QLSDLUpdatePixelBuffer()
 {
@@ -925,40 +915,23 @@ static void QLSDLUpdatePixelBuffer()
 
 	emulatorUpdatePixelBufferQL(ql_screen->pixels, emulatorScreenPtr,
 				    emulatorScreenPtrEnd, snap_mode[front],
-				    snap_blank[front]);
+				    snap_blank[front], SDLcolors,
+				    snap_flash[front]);
 
 	if (SDL_MUSTLOCK(ql_screen)) {
 		SDL_UnlockSurface(ql_screen);
 	}
 }
 
-// Needed for the shader code
-void QLSDLWritePixels(uint32_t *pixelPtr32)
-{
-	int front = snap_front;
-	if (front < 0)
-		return;
-	uint8_t *emulatorScreenPtr = snap_buf[front];
-	uint8_t *emulatorScreenPtrEnd = emulatorScreenPtr + snap_buf_len;
-
-	emulatorUpdatePixelBufferQL(pixelPtr32, emulatorScreenPtr,
-				    emulatorScreenPtrEnd, snap_mode[front],
-				    snap_blank[front]);
-}
-
 void QLSDLRenderScreen(void)
 {
-	void *texture_buffer;
-	int pitch;
-	int w, h;
-	SDL_PixelFormat pixelformat;
-
 	SDL_UpdateTexture(ql_texture, NULL, ql_screen->pixels,
 			  ql_screen->pitch);
 	SDL_RenderClear(ql_renderer);
 	if (!snapshot_blank) {
-		SDL_RenderCopyEx(ql_renderer, ql_texture, NULL, &dest_rect, 0, NULL,
-				 SDL_FLIP_NONE);
+		QLShaderBegin(ql_renderer, qlscreen.xres, qlscreen.yres);
+		SDL_RenderTexture(ql_renderer, ql_texture, NULL, &dest_rect);
+		QLShaderEnd(ql_renderer);
 	}
 
 	SDL_RenderPresent(ql_renderer);
@@ -966,28 +939,17 @@ void QLSDLRenderScreen(void)
 
 void SDLQLFullScreen(void)
 {
-	int w, h;
-
 	ql_fullscreen = !ql_fullscreen;
 
-	if (shaders_selected) {
-		QLGPUSetFullscreen();
-	} else {
-		SDL_SetWindowFullscreen(
-			ql_window,
-			ql_fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-	}
+	SDL_SetWindowFullscreen(ql_window,
+				ql_fullscreen ? SDL_WINDOW_FULLSCREEN : 0);
 }
 
 static void QLSDLUpdateScreen()
 {
 	renderer_idle = false;
-	if (shaders_selected) {
-		QLGPUUpdateDisplay();
-	} else {
-		QLSDLUpdatePixelBuffer();
-		QLSDLRenderScreen();
-	}
+	QLSDLUpdatePixelBuffer();
+	QLSDLRenderScreen();
 	renderer_idle = true;
 }
 
@@ -1006,38 +968,42 @@ static void QLSDLOpenJoystick(int index, int which)
 	if ((which > 0) && (which < 9)) {
 		// Convert from 1-base to 0-base
 		int which0 = which - 1;
-		int joysticks = SDL_NumJoysticks();
+		int joysticks = 0;
+		SDL_JoystickID *ids = SDL_GetJoysticks(&joysticks);
 
-		if (joysticks) {
-			// Check for duplicate indexes
-			if (QLConvertWhichToIndex(which0) == -1) {
-				if (joysticks > which0) {
+		if (joysticks && ids) {
+			if (joysticks > which0) {
+				SDL_JoystickID id = ids[which0];
+
+				// Check for duplicate ids
+				if (QLConvertWhichToIndex(id) == -1) {
 					joy[index].sdl_id =
-						SDL_JoystickOpen(which0);
+						SDL_OpenJoystick(id);
 					if (joy[index].sdl_id == NULL) {
 						if (V1)
 							printf("Joystick %i initialisation failed\n",
 							       index + 1);
 					} else {
-						joy[index].which = which0;
+						joy[index].which = id;
 						if (V1)
 							printf("Joystick %i initialised\n",
 							       index + 1);
 					}
 				} else {
 					if (V1)
-						printf("Joystick %i initialisation failed. Index %i too high\n",
+						printf("Joystick %i initialisation failed. Duplicate index %i\n",
 						       index + 1, which);
 				}
 			} else {
 				if (V1)
-					printf("Joystick %i initialisation failed. Duplicate index %i\n",
+					printf("Joystick %i initialisation failed. Index %i too high\n",
 					       index + 1, which);
 			}
 		} else {
 			if (V1)
-				printf("No joysticks detected by SDL2\n");
+				printf("No joysticks detected by SDL\n");
 		}
+		SDL_free(ids);
 	} else {
 		if ((V1) && which)
 			printf("Joystick %i initialisation failed. Unknown index: %i\n",
@@ -1048,7 +1014,10 @@ static void QLSDLOpenJoystick(int index, int which)
 
 /* Store the keys pressed */
 unsigned int sdl_keyrow[] = { 0, 0, 0, 0, 0, 0, 0, 0 };
-int sdl_shiftstate, sdl_controlstate, sdl_altstate, sdl_grfstate;
+static int sdl_shiftstate, sdl_controlstate, sdl_altstate, sdl_grfstate;
+#ifdef SQLUX_MCP_BRIDGE
+static SDL_AtomicInt mcp_modifiers;
+#endif
 int usegrfstate = 0;
 
 /*
@@ -1066,9 +1035,13 @@ int usegrfstate = 0;
 static int lle_mods = 0;                /* modifiers queued: ALT 1, CTRL 2, SHIFT 4 */
 static int lle_forced_code = -1;        /* translated key held, -1 = none */
 
-static int SDLQLHostMods(void)
+int QLSDLKeyModifiers(void)
 {
-	return sdl_altstate | (sdl_controlstate << 1) | (sdl_shiftstate << 2);
+	int modifiers = sdl_altstate | (sdl_controlstate << 1) | (sdl_shiftstate << 2);
+#ifdef SQLUX_MCP_BRIDGE
+	modifiers |= SDL_GetAtomicInt(&mcp_modifiers);
+#endif
+	return modifiers;
 }
 
 static void SDLQLSetMods(int mods)
@@ -1102,7 +1075,7 @@ static void SDLQLKeyrowChg(int code, int press)
 static void SDLQLModsChanged(void)
 {
 	if (ipc_lle_active() && lle_forced_code < 0)
-		SDLQLSetMods(SDLQLHostMods());
+		SDLQLSetMods(QLSDLKeyModifiers());
 }
 
 /*
@@ -1120,28 +1093,60 @@ static void SDLQLKeyEvent(int mod, int code, int pressed, int hle_row)
 	if (pressed) {
 		if (code == lle_forced_code)
 			return;         /* key repeat */
-		if ((mod & 7) != SDLQLHostMods()) {
+		if ((mod & 7) != QLSDLKeyModifiers()) {
 			/* translated key: with the modifiers of its translation */
 			SDLQLSetMods(mod & 7);
 			lle_forced_code = code;
 		} else if (lle_forced_code >= 0) {
 			/* a key with the physical modifiers ends the translation */
 			lle_forced_code = -1;
-			SDLQLSetMods(SDLQLHostMods());
+			SDLQLSetMods(QLSDLKeyModifiers());
 		}
 		SDLQLKeyrowChg(code, 1);
 	} else {
 		SDLQLKeyrowChg(code, 0);
 		if (code == lle_forced_code) {
 			lle_forced_code = -1;
-			SDLQLSetMods(SDLQLHostMods());
+			SDLQLSetMods(QLSDLKeyModifiers());
 		}
 	}
 }
 
+/*
+ * QL key sent when each host key went down. Its release must free that same
+ * key, even if the modifiers have changed meanwhile: e.g. 1 pressed, then
+ * shift pressed and 1 released would be looked up in the map as shift+1.
+ */
+static struct {
+	bool down;
+	int mod;
+	int code;
+} key_sent[SDL_SCANCODE_COUNT];
+
+static bool SDLQLKeySentValid(SDL_Scancode scancode)
+{
+	return (scancode > SDL_SCANCODE_UNKNOWN) &&
+	       (scancode < SDL_SCANCODE_COUNT);
+}
+
+static void SDLQLKeySent(SDL_Scancode scancode, int mod, int code)
+{
+	if (!SDLQLKeySentValid(scancode))
+		return;
+
+	/* Auto repeat with other modifiers: release the previous translation */
+	if (key_sent[scancode].down && key_sent[scancode].code != code)
+		SDLQLKeyEvent(key_sent[scancode].mod, key_sent[scancode].code,
+			      0, 1);
+
+	key_sent[scancode].down = true;
+	key_sent[scancode].mod = mod;
+	key_sent[scancode].code = code;
+}
+
 // Adjust for Windows and X11 generating different scan codes for dead keys
 #ifdef __WIN32__
-#define SDL_DEADKEY_1 SDLK_BACKQUOTE
+#define SDL_DEADKEY_1 SDLK_GRAVE
 #else
 #define SDL_DEADKEY_1 SDLK_SLASH
 #endif
@@ -1150,8 +1155,8 @@ static void SDLQLKeyEvent(int mod, int code, int pressed, int hle_row)
 // Note this is the Windows keymap. Modified from MacOS with no test
 static struct SDLQLMap_f sdlqlmap_DE[] = {
 	// These should be valid for all platforms
-	{ MOD_WILD, SDLK_z, QL_Y }, // Y	OK
-	{ MOD_WILD, SDLK_y, QL_Z }, // Z	OK
+	{ MOD_WILD, SDLK_Z, QL_Y }, // Y	OK
+	{ MOD_WILD, SDLK_Y, QL_Z }, // Z	OK
 	{ MOD_WILD, SDLK_MINUS, QL_SS }, // ß?	OK
 	{ MOD_WILD, 0xE4, QL_QUOTE }, // Ää 	OK
 	{ MOD_WILD, 0xF6, QL_SEMICOLON }, // Öö	OK
@@ -1184,8 +1189,8 @@ static struct SDLQLMap_f sdlqlmap_DE[] = {
 // This is the MacOS keymap. Mostly identical with the Windows one
 static struct SDLQLMap_f sdlqlmap_DE_MacOS[] = {
 	// These should be valid for all platforms
-	{ MOD_WILD, SDLK_z, QL_Y }, // Y	OK
-	{ MOD_WILD, SDLK_y, QL_Z }, // Z	OK
+	{ MOD_WILD, SDLK_Z, QL_Y }, // Y	OK
+	{ MOD_WILD, SDLK_Y, QL_Z }, // Z	OK
 	{ MOD_WILD, SDLK_MINUS, QL_SS }, // ß?	OK
 	{ MOD_WILD, 0xE4, QL_QUOTE }, // Ää 	OK
 	{ MOD_WILD, 0xF6, QL_SEMICOLON }, // Öö	OK
@@ -1209,9 +1214,9 @@ static struct SDLQLMap_f sdlqlmap_DE_MacOS[] = {
 	{ MOD_ALT, SDLK_6, (SWAP_ALT | SWAP_CNTRL | QL_0) }, // ]	OK
 	{ MOD_ALT, SDLK_8, (SWAP_ALT | SWAP_CNTRL | QL_MINUS) }, // {	OK
 	{ MOD_ALT, SDLK_9, (SWAP_ALT | SWAP_CNTRL | QL_EQUAL) }, // }	OK
-	{ MOD_ALT, SDLK_n,
+	{ MOD_ALT, SDLK_N,
 	  (SWAP_ALT | SWAP_CNTRL | QL_BACKSLASH) }, // ~	OK
-	{ MOD_ALT, SDLK_l, (SWAP_ALT | SWAP_CNTRL | QL_COMMA) }, // @	NOK
+	{ MOD_ALT, SDLK_L, (SWAP_ALT | SWAP_CNTRL | QL_COMMA) }, // @	NOK
 
 	{ 0x0, 0x0, 0x0 }
 };
@@ -1261,9 +1266,9 @@ static struct SDLQLMap_f sdlqlmap_GB_ch[] = {
 };
 
 static struct SDLQLMap_f sdlqlmap_GB[] = {
-	{ MOD_NONE, SDLK_BACKQUOTE, (SWAP_SHIFT | QL_3) }, // For UK Mac
+	{ MOD_NONE, SDLK_GRAVE, (SWAP_SHIFT | QL_3) }, // For UK Mac
 	{ MOD_SHIFT, SDLK_3, (SWAP_SHIFT | QL_POUND) },
-	{ MOD_SHIFT, SDLK_QUOTE, QL_2 },
+	{ MOD_SHIFT, SDLK_APOSTROPHE, QL_2 },
 	{ MOD_SHIFT, SDLK_2, QL_QUOTE },
 	{ MOD_NONE, SDLK_HASH, (SWAP_SHIFT | QL_3) },
 	{ MOD_SHIFT, SDLK_HASH, QL_POUND },
@@ -1287,8 +1292,8 @@ static struct SDLQLMap_f sdlqlmap_ES[] = {
 	{ MOD_SHIFT, 161, QLSH_2 }, // ¿
 	{ MOD_NONE, 186, (SWAP_SHIFT | SWAP_CNTRL | QL_Z) }, // º
 	{ MOD_SHIFT, 186, (SWAP_CNTRL | QL_Z) }, // º as no ª
-	{ MOD_NONE, SDLK_QUOTE, (SWAP_CNTRL | QL_LBRACKET) }, // '
-	{ MOD_SHIFT, SDLK_QUOTE, QLSH_COMMA }, // ?
+	{ MOD_NONE, SDLK_APOSTROPHE, (SWAP_CNTRL | QL_LBRACKET) }, // '
+	{ MOD_SHIFT, SDLK_APOSTROPHE, QLSH_COMMA }, // ?
 	{ MOD_NONE, SDLK_PLUS, (SWAP_SHIFT | QL_EQUAL) }, // +
 	{ MOD_SHIFT, SDLK_PLUS, QL_8 }, // *
 	{ MOD_NONE, SDL_DEADKEY_2, QL_LBRACKET }, // ´
@@ -1309,8 +1314,8 @@ static struct SDLQLMap_f sdlqlmap_ES[] = {
 	{ MOD_GRF, 231, (SWAP_CNTRL | QL_POUND) }, // }
 	{ MOD_GRF, SDL_DEADKEY_2, (SWAP_CNTRL | QL_EQUAL) }, // {
 	{ MOD_GRF, 186, (SWAP_CNTRL | QL_9) }, // backslash
-	{ MOD_GRF, SDLK_z, (SWAP_CNTRL | SWAP_SHIFT | QL_X) }, // «
-	{ MOD_GRF, SDLK_x, (SWAP_CNTRL | SWAP_SHIFT | QL_Y) }, // »
+	{ MOD_GRF, SDLK_Z, (SWAP_CNTRL | SWAP_SHIFT | QL_X) }, // «
+	{ MOD_GRF, SDLK_X, (SWAP_CNTRL | SWAP_SHIFT | QL_Y) }, // »
 	{ MOD_NONE, SDLK_KP_DIVIDE, (SWAP_SHIFT | QL_6) },
 	{ MOD_NONE, SDLK_KP_PLUS, (SWAP_SHIFT | QL_EQUAL) },
 	{ MOD_NONE, SDLK_KP_MULTIPLY, (SWAP_SHIFT | QL_8) },
@@ -1325,7 +1330,7 @@ static struct SDLQLMap_f sdlqlmap_IT[] = {
 	{ MOD_SHIFT, SDLK_6, (QLSH_7) },
 	{ MOD_SHIFT, SDLK_3, (SWAP_SHIFT | QL_POUND) },
 	{ MOD_SHIFT, SDLK_2, QL_QUOTE },
-	{ MOD_SHIFT, SDLK_QUOTE, QL_SLASH },
+	{ MOD_SHIFT, SDLK_APOSTROPHE, QL_SLASH },
 	{ MOD_SHIFT, 0xec, (QLSH_6) },
 	{ MOD_GRF, 0x2b, QL_RBRACKET }, // ]
 	{ MOD_GRF, 0xe8, QL_LBRACKET }, // [
@@ -1364,8 +1369,8 @@ static struct SDLQLMap_f sdlqlmap_PT[] = {
 	{ MOD_SHIFT, SDLK_8, QL_9 }, // (
 	{ MOD_SHIFT, SDLK_9, QL_0 }, // )
 	{ MOD_SHIFT, SDLK_0, (SWAP_SHIFT | QL_EQUAL) }, // =
-	{ MOD_NONE, SDLK_QUOTE, QL_QUOTE }, // ' (dead acute, then SPACE)
-	{ MOD_SHIFT, SDLK_QUOTE, QL_SLASH }, // ?
+	{ MOD_NONE, SDLK_APOSTROPHE, QL_QUOTE }, // ' (dead acute, then SPACE)
+	{ MOD_SHIFT, SDLK_APOSTROPHE, QL_SLASH }, // ?
 	{ MOD_NONE, SDLK_PLUS, (SWAP_SHIFT | QL_EQUAL) }, // +
 	{ MOD_SHIFT, SDLK_PLUS, QL_8 }, // *
 	{ MOD_NONE, SDL_DEADKEY_2, QL_QUOTE }, // dead acute
@@ -1392,9 +1397,9 @@ static struct SDLQLMap_f sdlqlmap_PT[] = {
 	{ MOD_ALT, SDLK_9, (SWAP_ALT | QL_RBRACKET) }, // ]
 	{ MOD_ALT | MOD_SHIFT, SDLK_8, (SWAP_ALT | QL_LBRACKET) }, // {
 	{ MOD_ALT | MOD_SHIFT, SDLK_9, (SWAP_ALT | QL_RBRACKET) }, // }
-	{ MOD_ALT, SDLK_QUOTE, (SWAP_ALT | SWAP_SHIFT | SWAP_CNTRL | QL_V) }, // §
-	{ MOD_ALT, SDLK_x, (SWAP_ALT | SWAP_SHIFT | SWAP_CNTRL | QL_X) }, // «
-	{ MOD_ALT | MOD_SHIFT, SDLK_x, (SWAP_ALT | SWAP_CNTRL | QL_Y) }, // »
+	{ MOD_ALT, SDLK_APOSTROPHE, (SWAP_ALT | SWAP_SHIFT | SWAP_CNTRL | QL_V) }, // §
+	{ MOD_ALT, SDLK_X, (SWAP_ALT | SWAP_SHIFT | SWAP_CNTRL | QL_X) }, // «
+	{ MOD_ALT | MOD_SHIFT, SDLK_X, (SWAP_ALT | SWAP_CNTRL | QL_Y) }, // »
 #else
 	// Windows and Linux (Alt-GR-based)
 	{ MOD_GRF, SDLK_2, (SWAP_SHIFT | QL_2) }, // @
@@ -1427,8 +1432,8 @@ static struct SDLQLMap sdlqlmap_default[] = { { SDLK_LEFT, QL_LEFT },
 						QL_RBRACKET },
 					      { SDLK_LEFTBRACKET, QL_LBRACKET },
 					      { SDLK_PERIOD, QL_PERIOD },
-					      { SDLK_BACKQUOTE, QL_POUND },
-					      { SDLK_QUOTE, QL_QUOTE },
+					      { SDLK_GRAVE, QL_POUND },
+					      { SDLK_APOSTROPHE, QL_QUOTE },
 					      { SDLK_BACKSLASH, QL_BACKSLASH },
 					      { SDLK_EQUALS, QL_EQUAL },
 					      { SDLK_SEMICOLON, QL_SEMICOLON },
@@ -1447,32 +1452,32 @@ static struct SDLQLMap sdlqlmap_default[] = { { SDLK_LEFT, QL_LEFT },
 					      { SDLK_8, QL_8 },
 					      { SDLK_9, QL_9 },
 
-					      { SDLK_a, QL_A },
-					      { SDLK_b, QL_B },
-					      { SDLK_c, QL_C },
-					      { SDLK_d, QL_D },
-					      { SDLK_e, QL_E },
-					      { SDLK_f, QL_F },
-					      { SDLK_g, QL_G },
-					      { SDLK_h, QL_H },
-					      { SDLK_i, QL_I },
-					      { SDLK_j, QL_J },
-					      { SDLK_k, QL_K },
-					      { SDLK_l, QL_L },
-					      { SDLK_m, QL_M },
-					      { SDLK_n, QL_N },
-					      { SDLK_o, QL_O },
-					      { SDLK_p, QL_P },
-					      { SDLK_q, QL_Q },
-					      { SDLK_r, QL_R },
-					      { SDLK_s, QL_S },
-					      { SDLK_t, QL_T },
-					      { SDLK_u, QL_U },
-					      { SDLK_v, QL_V },
-					      { SDLK_w, QL_W },
-					      { SDLK_y, QL_Y },
-					      { SDLK_x, QL_X },
-					      { SDLK_z, QL_Z },
+					      { SDLK_A, QL_A },
+					      { SDLK_B, QL_B },
+					      { SDLK_C, QL_C },
+					      { SDLK_D, QL_D },
+					      { SDLK_E, QL_E },
+					      { SDLK_F, QL_F },
+					      { SDLK_G, QL_G },
+					      { SDLK_H, QL_H },
+					      { SDLK_I, QL_I },
+					      { SDLK_J, QL_J },
+					      { SDLK_K, QL_K },
+					      { SDLK_L, QL_L },
+					      { SDLK_M, QL_M },
+					      { SDLK_N, QL_N },
+					      { SDLK_O, QL_O },
+					      { SDLK_P, QL_P },
+					      { SDLK_Q, QL_Q },
+					      { SDLK_R, QL_R },
+					      { SDLK_S, QL_S },
+					      { SDLK_T, QL_T },
+					      { SDLK_U, QL_U },
+					      { SDLK_V, QL_V },
+					      { SDLK_W, QL_W },
+					      { SDLK_Y, QL_Y },
+					      { SDLK_X, QL_X },
+					      { SDLK_Z, QL_Z },
 					      /* Map keypad */
 					      { SDLK_KP_DIVIDE, QL_SLASH },
 					      { SDLK_KP_MINUS, QL_MINUS },
@@ -1490,194 +1495,197 @@ static struct SDLQLMap sdlqlmap_default[] = { { SDLK_LEFT, QL_LEFT },
 					      { SDLK_KP_PERIOD, QL_PERIOD },
 					      { 0x0, 0x0 } };
 
-void QLSDProcessKey(SDL_Keysym *keysym, int pressed)
+static bool QLSDProcessKey(SDL_Keycode sym, SDL_Scancode scancode, int pressed)
 {
 	int i = 0;
 	//printf("Key %8x Scan %8x P: %i SH: %d ALT: %d CTRL: %d GRF: %d\n",
-	//	keysym->sym, keysym->scancode, pressed,
+	//	sym, scancode, pressed,
 	// 	sdl_shiftstate, sdl_altstate, sdl_controlstate,
 	//	sdl_grfstate); fflush(stdout);
 
 	/* Handle key pad entries that require shift - with the US keyboard */
-	if ((keysym->sym == SDLK_KP_MULTIPLY) && !sdlqlmap) {
+	if ((sym == SDLK_KP_MULTIPLY) && !sdlqlmap) {
 		if (pressed)
 		queueKey(1 << 2, QL_8, 0);
 		SDLQLKeyEvent(1 << 2, QL_8, pressed, 0);
-		return;
+		return true;
 	}
-	if ((keysym->sym == SDLK_KP_PLUS) && !sdlqlmap) {
+	if ((sym == SDLK_KP_PLUS) && !sdlqlmap) {
 		if (pressed)
 		queueKey(1 << 2, QL_EQUAL, 0);
 		SDLQLKeyEvent(1 << 2, QL_EQUAL, pressed, 0);
-		return;
+		return true;
 	}
 
 	/* Convert keypad entries that depend on num lock not being set */
-	if (((SDL_GetModState() & KMOD_NUM) != (KMOD_NUM)) && pressed) {
-		switch (keysym->sym) {
+	if ((SDL_GetModState() & SDL_KMOD_NUM) != (SDL_KMOD_NUM)) {
+		switch (sym) {
 		case SDLK_KP_1:
-			keysym->sym = SDLK_END;
+			sym = SDLK_END;
 			break;
 		case SDLK_KP_2:
-			keysym->sym = SDLK_DOWN;
+			sym = SDLK_DOWN;
 			break;
 		case SDLK_KP_3:
-			keysym->sym = SDLK_PAGEDOWN;
+			sym = SDLK_PAGEDOWN;
 			break;
 		case SDLK_KP_4:
-			keysym->sym = SDLK_LEFT;
+			sym = SDLK_LEFT;
 			break;
 		case SDLK_KP_5:
-			return;
+			return false;
 		case SDLK_KP_6:
-			keysym->sym = SDLK_RIGHT;
+			sym = SDLK_RIGHT;
 			break;
 		case SDLK_KP_7:
-			keysym->sym = SDLK_HOME;
+			sym = SDLK_HOME;
 			break;
 		case SDLK_KP_8:
-			keysym->sym = SDLK_UP;
+			sym = SDLK_UP;
 			break;
 		case SDLK_KP_9:
-			keysym->sym = SDLK_PAGEUP;
+			sym = SDLK_PAGEUP;
 			break;
 		case SDLK_KP_0:
-			keysym->sym = SDLK_INSERT;
+			sym = SDLK_INSERT;
 			break;
 		case SDLK_KP_PERIOD:
-			keysym->sym = SDLK_DELETE;
+			sym = SDLK_DELETE;
 			break;
 		}
 	}
 
 	/* Handle extended cursor keys */
 	/* backspace maps to control left */
-	if (keysym->sym == SDLK_BACKSPACE) {
+	if (sym == SDLK_BACKSPACE) {
 		if (pressed)
 		queueKey(1 << 1, 49, 0);
 		SDLQLKeyEvent(1 << 1, 49, pressed, 0);
-		return;
+		return true;
 	}
 	/* Delete maps to control right */
-	if (keysym->sym == SDLK_DELETE) {
+	if (sym == SDLK_DELETE) {
 		if (pressed)
 		queueKey(1 << 1, 52, 0);
 		SDLQLKeyEvent(1 << 1, 52, pressed, 0);
-		return;
+		return true;
 	}
 	/* Home maps to alt left */
-	if (keysym->sym == SDLK_HOME) {
+	if (sym == SDLK_HOME) {
 		if (pressed)
 		queueKey(1 << 0, 49, 0);
 		SDLQLKeyEvent(1 << 0, 49, pressed, 0);
-		return;
+		return true;
 	}
 	/* End maps to alt right */
-	if (keysym->sym == SDLK_END) {
+	if (sym == SDLK_END) {
 		if (pressed)
 		queueKey(1 << 0, 52, 0);
 		SDLQLKeyEvent(1 << 0, 52, pressed, 0);
-		return;
+		return true;
 	}
 	/* Insert maps to shift F4 */
-	if (keysym->sym == SDLK_INSERT) {
+	if (sym == SDLK_INSERT) {
 		if (pressed)
 		queueKey(1 << 2, 56, 0);
 		SDLQLKeyEvent(1 << 2, 56, pressed, 0);
-		return;
+		return true;
 	}
 	/* Page Up maps to shift down */
-	if (keysym->sym == SDLK_PAGEUP) {
+	if (sym == SDLK_PAGEUP) {
 		if (pressed)
 		queueKey(1 << 2, 50, 0);
 		SDLQLKeyEvent(1 << 2, 50, pressed, 0);
-		return;
+		return true;
 	}
 	/* Page Down maps to shift down */
-	if (keysym->sym == SDLK_PAGEDOWN) {
+	if (sym == SDLK_PAGEDOWN) {
 		if (pressed)
 		queueKey(1 << 2, 55, 0);
 		SDLQLKeyEvent(1 << 2, 55, pressed, 0);
-		return;
+		return true;
 	}
 
-	switch (keysym->sym) {
+	switch (sym) {
 	case SDLK_LSHIFT:
 	case SDLK_RSHIFT:
 		sdl_shiftstate = pressed;
 		SDLQLModsChanged();
-		return;
+		return true;
 	case SDLK_LCTRL:
 	case SDLK_RCTRL:
 		sdl_controlstate = pressed;
 		SDLQLModsChanged();
-		return;
+		return true;
 	case SDLK_RALT:
 		if (usegrfstate) {
 			sdl_grfstate = pressed;
-			return;
+			return true;
 		}
 		// else drop through
 	case SDLK_LALT:
 		sdl_altstate = pressed;
 		SDLQLModsChanged();
-		return;
+		return true;
 	case SDLK_F11:
 		if (pressed)
 			SDLQLFullScreen();
-		return;
+		return true;
 	case SDLK_F10:          /* toggle configured speed / unlimited speed */
 		if (pressed)
-			SDL_AtomicSet(&speed_toggle_request, 1);
-		return;
+			SDL_SetAtomicInt(&speed_toggle_request, 1);
+		return true;
 	case SDLK_F12: {        /* reset the QL (once per press) */
 		static int f12_down = 0;
 
 		if (pressed && !f12_down)
 			emulatorRequestReset();
 		f12_down = pressed;
-		return;
+		return true;
 	}
 	}
 
+	int modifiers = QLSDLKeyModifiers();
+	int alt = modifiers & 1;
+	int control = (modifiers >> 1) & 1;
+	int shift = (modifiers >> 2) & 1;
+
 #ifndef __WIN32__
 	// Convert X11 dead keys
-	if (keysym->sym == 0x40000000) {
-		keysym->sym = keysym->scancode;
+	if (sym == 0x40000000) {
+		sym = scancode;
 		// Avoid spanish deadkey clash with keycode for 4
-		if ((keyboard == KEY_ES) && (keysym->sym == SDLK_4)) {
-			keysym->sym = SDL_DEADKEY_2;
+		if ((keyboard == KEY_ES) && (sym == SDLK_4)) {
+			sym = SDL_DEADKEY_2;
 		}
 		// Portuguese dead keys right of + and right of º
 		if (keyboard == KEY_PT) {
-			if (keysym->scancode == SDL_SCANCODE_RIGHTBRACKET)
-				keysym->sym = SDL_DEADKEY_2;
-			else if ((keysym->scancode == SDL_SCANCODE_BACKSLASH) ||
-				 (keysym->scancode == SDL_SCANCODE_NONUSHASH))
-				keysym->sym = SDL_DEADKEY_TILDE;
+			if (scancode == SDL_SCANCODE_RIGHTBRACKET)
+				sym = SDL_DEADKEY_2;
+			else if ((scancode == SDL_SCANCODE_BACKSLASH) ||
+				 (scancode == SDL_SCANCODE_NONUSHASH))
+				sym = SDL_DEADKEY_TILDE;
 		}
 	}
 #endif
 
 	// Action Spanish deadkeys not processed in MGE ROM
-	if ((keyboard == KEY_ES) && (!sdl_grfstate) && (!sdl_controlstate)) {
+	if ((keyboard == KEY_ES) && (!sdl_grfstate) && (!control)) {
 		if (pressed) {
-			if (((keysym->sym == SDL_DEADKEY_1) &&
-			     sdl_shiftstate) ||
-			    ((keysym->sym == SDL_DEADKEY_2) &&
-			     sdl_shiftstate)) {
-				dkey.id = keysym->sym;
-				dkey.action = (keysym->sym == SDL_DEADKEY_2) ?
+			if (((sym == SDL_DEADKEY_1) && shift) ||
+			    ((sym == SDL_DEADKEY_2) && shift)) {
+				dkey.id = sym;
+				dkey.action = (sym == SDL_DEADKEY_2) ?
 						      KEY_ACTION_DIA :
 						      KEY_ACTION_CIR;
 				dkey.ignore = true;
-				return;
+				return true;
 			}
 		} else {
-			if ((dkey.id == keysym->sym) && dkey.ignore) {
+			if ((dkey.id == sym) && dkey.ignore) {
 				dkey.id = 0;
 				dkey.ignore = false;
-				return;
+				return true;
 			}
 		}
 	}
@@ -1687,32 +1695,30 @@ void QLSDProcessKey(SDL_Keysym *keysym, int pressed)
 		if (pressed) {
 			int replace_mod;
 
-			if ((keysym->sym == SDLK_a) ||
-			    (keysym->sym == SDLK_e) ||
-			    (keysym->sym == SDLK_i) ||
-			    (keysym->sym == SDLK_o) ||
-			    (keysym->sym == SDLK_u)) {
+			if ((sym == SDLK_A) || (sym == SDLK_E) ||
+			    (sym == SDLK_I) || (sym == SDLK_O) ||
+			    (sym == SDLK_U)) {
 				// determine what key combination to send
 				if (dkey.action == KEY_ACTION_CIR) {
-					switch (keysym->sym) {
-					case SDLK_a:
+					switch (sym) {
+					case SDLK_A:
 						replace_mod = 0x02;
 						dkey.replace_code = QL_PERIOD;
 						break;
-					case SDLK_e:
+					case SDLK_E:
 						replace_mod = 0x06;
 						dkey.replace_code = QL_L;
 						break;
-					case SDLK_i:
+					case SDLK_I:
 						replace_mod = 0x06;
 						dkey.replace_code = QL_P;
 						break;
-					case SDLK_o:
+					case SDLK_O:
 						replace_mod = 0x06;
 						dkey.replace_code =
 							QL_SEMICOLON;
 						break;
-					case SDLK_u:
+					case SDLK_U:
 						replace_mod = 0x02;
 						dkey.replace_code =
 							QL_SEMICOLON;
@@ -1720,29 +1726,29 @@ void QLSDProcessKey(SDL_Keysym *keysym, int pressed)
 					}
 				} else if (dkey.action == KEY_ACTION_DIA) {
 					replace_mod = 0x06;
-					switch (keysym->sym) {
-					case SDLK_a:
+					switch (sym) {
+					case SDLK_A:
 						dkey.replace_code =
-							sdl_shiftstate ?
+							shift ?
 								QL_SLASH :
 								QL_R;
 						break;
-					case SDLK_e:
+					case SDLK_E:
 						dkey.replace_code = QL_S;
 						break;
-					case SDLK_i:
+					case SDLK_I:
 						dkey.replace_code = QL_M;
 						break;
-					case SDLK_o:
+					case SDLK_O:
 						dkey.replace_code =
-							sdl_shiftstate ? QL_D :
+							shift ? QL_D :
 									 QL_4;
 						break;
-					case SDLK_u:
-						if (!sdl_shiftstate)
+					case SDLK_U:
+						if (!shift)
 							replace_mod = 0x04;
 						dkey.replace_code =
-							sdl_shiftstate ?
+							shift ?
 								QL_G :
 								QL_BACKSLASH;
 						break;
@@ -1750,7 +1756,7 @@ void QLSDProcessKey(SDL_Keysym *keysym, int pressed)
 				}
 
 				// Need to detect the release of the translated key
-				dkey.id = keysym->sym;
+				dkey.id = sym;
 				dkey.ignore = false;
 			} else {
 				// Need to send base key
@@ -1768,33 +1774,42 @@ void QLSDProcessKey(SDL_Keysym *keysym, int pressed)
 			// Clear the deadkey
 			dkey.action = KEY_ACTION_NONE;
 
-			// Press the key
+			// Press the key, with its modifiers; its release frees it
+			SDLQLKeySent(scancode, replace_mod, dkey.replace_code);
 			queueKey(replace_mod, dkey.replace_code, 0);
-			SDLQLKeyrowChg(dkey.replace_code, pressed);
-			return;
+			SDLQLKeyEvent(replace_mod, dkey.replace_code, pressed, 1);
+			return true;
 		}
 	}
 
+	// Release the QL key sent when this key went down
+	if (!pressed && SDLQLKeySentValid(scancode) && key_sent[scancode].down) {
+		key_sent[scancode].down = false;
+		SDLQLKeyEvent(key_sent[scancode].mod, key_sent[scancode].code,
+			      0, 1);
+		return true;
+	}
+
 	// Check for releasing a translated dead key
-	if (!pressed && (dkey.id == keysym->sym) && !dkey.ignore) {
+	if (!pressed && (dkey.id == sym) && !dkey.ignore) {
 		SDLQLKeyrowChg(dkey.replace_code, pressed);
 		dkey.replace_code = 0;
 		dkey.id = 0;
-		return;
+		return true;
 	} else {
 		if (sdlqlmap) {
 #ifdef __WIN32__
 			// Windows always sets the control key when alt Gr is pressed
-			int mod = sdl_altstate |
-				  ((sdl_controlstate && (!sdl_grfstate)) ? 2 :
+			int mod = alt |
+				  ((control && (!sdl_grfstate)) ? 2 :
 									   0) |
-				  sdl_shiftstate << 2 | sdl_grfstate << 4;
+				  shift << 2 | sdl_grfstate << 4;
 #else
-			int mod = sdl_altstate | (sdl_controlstate << 1) |
-				  sdl_shiftstate << 2 | sdl_grfstate << 4;
+			int mod = alt | (control << 1) |
+				  shift << 2 | sdl_grfstate << 4;
 #endif
 			while (sdlqlmap[i].sdl_kc != 0) {
-				if ((keysym->sym == sdlqlmap[i].sdl_kc) &&
+				if ((sym == sdlqlmap[i].sdl_kc) &&
 				    ((sdlqlmap[i].mod == MOD_WILD) ||
 				     (mod == sdlqlmap[i].mod))) {
 					int code = sdlqlmap[i].code;
@@ -1815,10 +1830,12 @@ void QLSDProcessKey(SDL_Keysym *keysym, int pressed)
 						mod ^= 0x1;
 					}
 					if (pressed) {
+						SDLQLKeySent(scancode, mod,
+							     code);
 						queueKey(mod, code, 0);
 					}
 					SDLQLKeyEvent(mod, code, pressed, 1);
-					return; // Only one key can be mapped
+					return true; // Only one key can be mapped
 				}
 				i++;
 			}
@@ -1828,24 +1845,43 @@ void QLSDProcessKey(SDL_Keysym *keysym, int pressed)
 	i = 0;
 
 	// Merge back alt Gr and Alt
-	int sdl_altcomstate = (sdl_altstate | sdl_grfstate) ? 1 : 0;
+	int sdl_altcomstate = (alt | sdl_grfstate) ? 1 : 0;
 
 	while (sdlqlmap_default[i].sdl_kc != 0) {
-		if (keysym->sym == sdlqlmap_default[i].sdl_kc) {
-			int mod = sdl_altcomstate | sdl_controlstate << 1 |
-				  sdl_shiftstate << 2;
+		if (sym == sdlqlmap_default[i].sdl_kc) {
+			int mod = sdl_altcomstate | control << 1 |
+				  shift << 2;
 
 			int code = sdlqlmap_default[i].code;
 
 			if (pressed) {
+				SDLQLKeySent(scancode, mod, code);
 				queueKey(mod, code, 0);
 			}
 			SDLQLKeyEvent(mod, code, pressed, 1);
-			return; // Only one key can be mapped
+			return true; // Only one key can be mapped
 		}
 		i++;
 	}
+	return false;
 }
+
+#ifdef SQLUX_MCP_BRIDGE
+int QLSDLMCPKey(SDL_Keycode key, unsigned modifiers, int pressed)
+{
+	SDL_Scancode scancode = SDL_GetScancodeFromKey(key, NULL);
+	if (pressed) {
+		SDL_SetAtomicInt(&mcp_modifiers, modifiers);
+		SDLQLModsChanged();
+	}
+	bool handled = QLSDProcessKey(key, scancode, pressed);
+	if (!pressed || !handled) {
+		SDL_SetAtomicInt(&mcp_modifiers, 0);
+		SDLQLModsChanged();
+	}
+	return handled;
+}
+#endif
 
 static void setKeyboardLayout(void)
 {
@@ -1904,55 +1940,45 @@ static void setKeyboardLayout(void)
 	}
 }
 
-static void QLSDLProcessMouse(int *qlx, int *qly, int x, int y)
+/* From window coordinates to a pixel of the QL screen */
+static void QLSDLProcessMouse(int *qlx, int *qly, float x, float y)
 {
-	*qlx = 0;
-	*qly = 0;
-	float x_ratio, y_ratio;
+	float fx, fy;
 
-	if (SDL_GetWindowFlags(ql_window) & SDL_WINDOW_ALLOW_HIGHDPI) {
-		x *= 2;
-		y *= 2;
-	}
+	SDL_RenderCoordinatesFromWindow(ql_renderer, x, y, &x, &y);
+	fx = (x - dest_rect.x) / dest_rect.w;
+	fy = (y - dest_rect.y) / dest_rect.h;
+	QLShaderDistort(&fx, &fy);
 
-	if (x < dest_rect.x) {
-		*qlx = 0;
-	} else if (x > (dest_rect.w + dest_rect.x)) {
-		*qlx = qlscreen.xres - 1;
-	} else {
-		x_ratio = (float)dest_rect.w / (float)qlscreen.xres;
-
-		x -= dest_rect.x;
-
-		*qlx = ((float)x / x_ratio);
-	}
-
-	if (y < dest_rect.y) {
-		*qly = 0;
-	} else if (y > (dest_rect.h + dest_rect.y)) {
-		*qly = qlscreen.yres - 1;
-	} else {
-		y_ratio = (float)dest_rect.h / (float)qlscreen.yres;
-
-		y -= dest_rect.y;
-
-		*qly = ((float)y / y_ratio);
-	}
+	*qlx = (int)(fx * qlscreen.xres);
+	*qly = (int)(fy * qlscreen.yres);
+	*qlx = SDL_clamp(*qlx, 0, qlscreen.xres - 1);
+	*qly = SDL_clamp(*qly, 0, qlscreen.yres - 1);
 }
 
-static void QLProcessMouse(int x, int y)
+static void QLProcessMouse(float x, float y)
 {
 	int qlx = 0, qly = 0;
 
-	if (shaders_selected)
-		QLGPUProcessMouse(&qlx, &qly, x, y);
-	else
-		QLSDLProcessMouse(&qlx, &qly, x, y);
+	QLSDLProcessMouse(&qlx, &qly, x, y);
 
 	QLMovePointer(qlx, qly);
 }
 
 static int qimsi_buttons_down;
+
+/* SDL3 gives the relative motion in fractions of a pixel: keep the rest */
+static void QLMouseRel(float xrel, float yrel, int *dx, int *dy)
+{
+	static float rx, ry;
+
+	rx += xrel;
+	ry += yrel;
+	*dx = (int)rx;
+	*dy = (int)ry;
+	rx -= *dx;
+	ry -= *dy;
+}
 
 static void QLQimsiButton(int sdl_button, int press)
 {
@@ -2036,120 +2062,106 @@ static void QLProcessJoystickButton(Sint32 which, Sint16 button, Sint16 pressed)
 }
 #endif
 
-void QLSDLProcessEvents(void)
+int QLSDLProcessEvents(SDL_Event *event)
 {
-	SDL_Event event;
 	int keypressed;
 	int w, h;
 
-#if __EMSCRIPTEN__
-	if (!SDL_PollEvent(&event)) {
-		return;
-	}
-#else
-	while (1) {
-		// Blocking wait: without events the thread sleeps instead of
-		// spinning (polling SDL_PollEvent kept a whole core busy). Key
-		// events and the refresh request (SDL_USEREVENT) wake it up at
-		// once; the timeout is only a safety net.
-		if (!SDL_WaitEventTimeout(&event, 10)) {
-			continue;
-		}
-#endif
-	switch (event.type) {
-	case SDL_KEYDOWN:
-		QLSDProcessKey(&event.key.keysym, 1);
+	switch (event->type) {
+	case SDL_EVENT_KEY_DOWN:
+		QLSDProcessKey(event->key.key, event->key.scancode, 1);
 		break;
-	case SDL_KEYUP:
-		QLSDProcessKey(&event.key.keysym, 0);
+	case SDL_EVENT_KEY_UP:
+		QLSDProcessKey(event->key.key, event->key.scancode, 0);
 		break;
 #ifndef SDL_JOYSTICK_DISABLED
-	case SDL_JOYAXISMOTION:
-		QLProcessJoystickAxis(event.jaxis.which, event.jaxis.axis,
-				      event.jaxis.value);
+	case SDL_EVENT_JOYSTICK_AXIS_MOTION:
+		QLProcessJoystickAxis(event->jaxis.which, event->jaxis.axis,
+				      event->jaxis.value);
 
 		break;
-	case SDL_JOYBUTTONDOWN:
-		QLProcessJoystickButton(event.jbutton.which,
-					event.jbutton.button, 1);
+	case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
+		QLProcessJoystickButton(event->jbutton.which,
+					event->jbutton.button, 1);
 		break;
-	case SDL_JOYBUTTONUP:
-		QLProcessJoystickButton(event.jbutton.which,
-					event.jbutton.button, 0);
+	case SDL_EVENT_JOYSTICK_BUTTON_UP:
+		QLProcessJoystickButton(event->jbutton.which,
+					event->jbutton.button, 0);
 		break;
 #endif
-	case SDL_QUIT:
-		return;
+	case SDL_EVENT_QUIT:
+		return 0;
 		break;
-	case SDL_MOUSEMOTION:
+	case SDL_EVENT_MOUSE_MOTION: {
+		int dx, dy;
+
+		QLMouseRel(event->motion.xrel, event->motion.yrel, &dx, &dy);
 		if (qimsi_mapped)
-			qimsi_move(event.motion.xrel, event.motion.yrel);
+			qimsi_move(dx, dy);
 		else if (qimi_mapped)
-			qimi_move(event.motion.xrel, event.motion.yrel);
+			qimi_move(dx, dy);
 		else if (ice_mapped)
-			ice_move(event.motion.xrel, event.motion.yrel);
+			ice_move(dx, dy);
 		else if (thor_mapped)
-			thor_move(event.motion.xrel, event.motion.yrel);
+			thor_move(dx, dy);
 		else
-			QLProcessMouse(event.motion.x, event.motion.y);
+			QLProcessMouse(event->motion.x, event->motion.y);
 		//inside=1;
 		break;
-	case SDL_MOUSEBUTTONDOWN:
+	}
+	case SDL_EVENT_MOUSE_BUTTON_DOWN:
 		if (qimsi_mapped || qimi_mapped || ice_mapped ||
 		    thor_mapped)
-			QLQimsiButton(event.button.button, 1);
+			QLQimsiButton(event->button.button, 1);
 		else
-			QLButton(event.button.button, 1);
+			QLButton(event->button.button, 1);
 		break;
-	case SDL_MOUSEBUTTONUP:
+	case SDL_EVENT_MOUSE_BUTTON_UP:
 		if (qimsi_mapped || qimi_mapped || ice_mapped ||
 		    thor_mapped)
-			QLQimsiButton(event.button.button, 0);
+			QLQimsiButton(event->button.button, 0);
 		else
-			QLButton(event.button.button, 0);
+			QLButton(event->button.button, 0);
 		break;
-	case SDL_MOUSEWHEEL:
-		if (qimsi_mapped)
-			qimsi_scroll(-event.wheel.y);
+	case SDL_EVENT_MOUSE_WHEEL: {
+		static float wheel;
+		int dz;
+
+		/* SDL3 gives fractions of a step too: keep the rest */
+		wheel += event->wheel.y;
+		dz = (int)wheel;
+		wheel -= dz;
+		if (qimsi_mapped && dz)
+			qimsi_scroll(-dz);
 		break;
-	case SDL_WINDOWEVENT:
-		if (event.window.windowID == ql_windowid) {
-			switch (event.window.event) {
-			case SDL_WINDOWEVENT_ENTER:
-				SDL_ShowCursor(SDL_DISABLE);
-				break;
-			case SDL_WINDOWEVENT_LEAVE:
-				SDL_ShowCursor(SDL_ENABLE);
-				break;
-			case SDL_WINDOWEVENT_RESIZED:
-				if (shaders_selected)
-					QLGPUSetSize(event.window.data1,
-						     event.window.data2);
-				QLSDLUpdateScreen();
-				break;
-			case SDL_WINDOWEVENT_SIZE_CHANGED:
-				break;
-			case SDL_WINDOWEVENT_EXPOSED:
-				QLSDLUpdateScreen();
-				break;
-			}
-		}
+	}
+	case SDL_EVENT_WINDOW_MOUSE_ENTER:
+		if (event->window.windowID == ql_windowid)
+			SDL_HideCursor();
 		break;
-	case SDL_USEREVENT:
-		switch (event.user.code) {
+	case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+		if (event->window.windowID == ql_windowid)
+			SDL_ShowCursor();
+		break;
+	case SDL_EVENT_WINDOW_RESIZED:
+	case SDL_EVENT_WINDOW_EXPOSED:
+		if (event->window.windowID == ql_windowid)
+			QLSDLUpdateScreen();
+		break;
+	case SDL_EVENT_USER:
+		switch (event->user.code) {
 		case USER_CODE_SCREENREFRESH:
 			QLSDLUpdateScreen();
 			break;
 		case USER_CODE_EMUEXIT:
-			return;
+			return 0;
 		}
 		break;
 	default:
 		break;
 	}
-#if !__EMSCRIPTEN__
-}
-#endif
+
+	return 1;
 }
 
 void QLSDLExit(void)
@@ -2159,13 +2171,10 @@ void QLSDLExit(void)
 #ifndef SDL_JOYSTICK_DISABLED
 	for (int i = 0; i < 2; ++i) {
 		if (joy[i].sdl_id)
-			SDL_JoystickClose(joy[i].sdl_id);
+			SDL_CloseJoystick(joy[i].sdl_id);
 	}
 #endif
 
-
 	active_metronome = 0; // <-- Detiene el bucle del hilo suavemente
-	if (shaders_selected) {
-		QLGPUClean();
-	}
+	QLShaderQuit();
 }
