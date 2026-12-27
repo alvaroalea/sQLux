@@ -45,7 +45,7 @@ UQLX is designed to cooperate neatly with the underlying OS, some of the feature
 
 ## 1.1 System Requirements
 
-Nearly any UNIX or similar system will do, provided you have gcc and SDL2 installed.
+Nearly any UNIX or similar system will do, provided you have gcc and SDL3 installed.
 
 ---
 
@@ -69,7 +69,7 @@ So far the supported machines/OS are:
 - Windows on x86. x86_64
 - MacOS on x86_64, arm64
 
-sQLux requires SDL2 library, so make sure you have installed the development package for that on your distro or OS.
+sQLux requires the SDL3 library, so make sure you have installed the development package for that on your distro or OS.
 It also requires the kacl-cli and/or the git binary to generate correct build version.
 
 To make it
@@ -552,7 +552,7 @@ CPU_TIMING = 68000
 ```
 
 `ZX8301_CONTENTION`
-Emulates the wait states the ZX8301 inserts in CPU accesses to the internal 128K of RAM. Each line is divided into 40 slots of 12 cycles, of which the ZX8301 uses 28 in the visible lines and 27 in the other lines (fitted to measurements on a real QL), and the CPU can only start a RAM access at the beginning of a busy slot. Writes always get at least one wait state. ROM, I/O and expansion RAM are not affected. The slots last the same real time at any speed, so at other speeds they last more or fewer cycles of the CPU. It is not applied at unlimited speed (`SPEED = 0`) or with `CPU_TIMING = 68000`. The slot mechanism follows the `ql_timing` module of the MiSTer QL core by Marcel Kilgus and Daniele Terdina. Enabled by default (1); set to 0 to disable.
+Emulates the wait states the ZX8301 inserts in CPU accesses to the internal 128K of RAM. Each line is divided into 40 slots of 12 cycles, of which the ZX8301 keeps 32 busy in the visible lines and 8 in the other lines (DRAM refresh), measured on a real QL by timing a copy loop line by line through the frame, and the CPU can only start a RAM access at the beginning of a busy slot. Writes to RAM and to the peripheral registers always get at least one wait state. ROM, reads from the peripheral registers and expansion RAM are not affected. The slots last the same real time at any speed, so at other speeds they last more or fewer cycles of the CPU. It is not applied at unlimited speed (`SPEED = 0`) or with `CPU_TIMING = 68000`. The slot mechanism follows the `ql_timing` module of the MiSTer QL core by Marcel Kilgus and Daniele Terdina. Enabled by default (1); set to 0 to disable.
 
 ```
 ZX8301_CONTENTION = 0
@@ -580,14 +580,14 @@ SOUND = 4
 ```
 
 `JOY1`
-The index into SDL2 for a joystick to emulate connection to the QL through the CTL1 port. An integer in the range 1 to 8. 1 maps to the first joystick detected by SDL2.
+The index into SDL3 for a joystick to emulate connection to the QL through the CTL1 port. An integer in the range 1 to 8. 1 maps to the first joystick detected by SDL3.
 
 ```
 JOY1 = 1
 ```
 
 `JOY2`
-The index into SDL2 for a joystick to emulate connection to the QL through the CTL2 port. An integer in the range 1 to 8. 1 maps to the first joystick detected by SDL2.
+The index into SDL3 for a joystick to emulate connection to the QL through the CTL2 port. An integer in the range 1 to 8. 1 maps to the first joystick detected by SDL3.
 
 ```
 JOY2 = 1
@@ -600,18 +600,10 @@ JOY2 = 1
 PALETTE = 1
 ```
 
-`SHADER` Selects shader support. 0 disables shaders. 1 enables a "flat" shader. 2 enables a shader including emulated barrel distortion. Disabled by default.  
-Note that sQLux must have been compiled with shader support. See the [Shader documentation](docs/shaders.md) for more details.
+`SHADER` Selects the CRT shader. 0 disables it (default). 1 enables a "flat" shader. 2 enables a shader including emulated barrel distortion. Add 64, 128 or 192 for a grey, amber or green display. Needs sQLux built with SDL 3.4 or later. See the [Shader documentation](docs/shaders.md) for more details.
 
 ```
 SHADER = 2
-```
-
-`SHADER_FILE`
-The path to the GPU shader (written in OpenGL Shading Language) that is loaded when `SHADER` is set to 1 or 2.
-
-```
-SHADER_FILE = ../shaders/crt-pi.glsl
 ```
 
 and here is the example of an actual sqlux.ini file. You will find more recent versions of it with every sQLux distribution.
@@ -803,7 +795,7 @@ To prevent visual tearing and flicker, screen buffer transitions are synchronize
 
 ## 5.5 Keyboard
 
-By default sQLux uses scancodes in SDL2, this means the keymap is based on USA keyboard. This is very close to the QL layout and mainly the closest key in physical position is mapped to the equivalent QL key.
+By default sQLux uses scancodes in SDL3, this means the keymap is based on USA keyboard. This is very close to the QL layout and mainly the closest key in physical position is mapped to the equivalent QL key.
 
 This scheme does not take into account international keyboard on the host of international versions of the rom in the emulator. See the `KBD` option to select a British or German keyboard
 
@@ -837,12 +829,12 @@ The same chip is also available as the QLIONT AY (`QLIONT_AY = 1`), without ROM,
 
 ## 5.7 Joystick
 
-SDL2 is used to provide Joystick support. Analogue or digital joysticks are supported. Axis 0 and axis 1 of the joystick are mapped. Moving the joystick generates key presses. All buttons on the joystick are mapped to the fire key.
+SDL3 is used to provide Joystick support. Analogue or digital joysticks are supported. Axis 0 and axis 1 of the joystick are mapped. Moving the joystick generates key presses. All buttons on the joystick are mapped to the fire key.
 As documented by [Sinclair](http://www.dilwyn.me.uk/docs/ebooks/olqlug/QL%20Manual%20-%20Concepts.htm#joystick), Joystick 1 (assumed connected through CTL1) maps to the cursor keys and spacebar. Joystick 2 (assumed connected through CTL2) maps to F1 through to F5.
 
 ## 5.7.1 Known limitations
 
-Currently only devices that are detected by SDL2 as Joysticks are supported. Devices that are _only_ identified as GameControllers are not supported.
+Currently only devices that are detected by SDL3 as Joysticks are supported. Devices that are _only_ identified as Gamepads are not supported.
 
 # 6 Filesystems
 

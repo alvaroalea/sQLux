@@ -11,7 +11,7 @@
 #include "QL_sound.h"
 #include "QL_config.h"
 #include "QInstAddr.h"
-#include "SDL2screen.h"
+#include "SDL3screen.h"
 #include "qmtrap.h"
 #include "unixstuff.h"
 #include "QL_sound.h"
@@ -72,10 +72,13 @@ static uw8 KeyRow(short row)
 {
     int mod;
 
-    if(row == 7)
-        mod = sdl_shiftstate + (sdl_altstate << 2) + (sdl_controlstate << 1);
-    else
-        mod=0;
+    if (row == 7) {
+        /* The QL matrix puts Shift in bit 0 and Alt in bit 2. */
+        int host = QLSDLKeyModifiers();
+        mod = ((host & 4) >> 2) | (host & 2) | ((host & 1) << 2);
+    } else {
+        mod = 0;
+    }
 
     return sdl_keyrow[row] + mod;
 }
@@ -224,8 +227,14 @@ void WriteIPC(void)		/* ROM patch: writing to IPC */
     }
 }
 
+/* The IPC keeps at most 7 keys the QL has not read yet: it loses the ones
+ * that come after them, as on a QL */
+#define IPC_KEYS_MAX 7
+
 void queueKey(short m,short code,uw16 asciiChar)
 {
+  if(qCharLen()>=IPC_KEYS_MAX) return;
+
   charBuff[charTail][1]=code;
   code=0;
   if(m&SHIFT) code|=4;

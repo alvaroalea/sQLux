@@ -356,7 +356,7 @@ static void cardsFit(const char *romDir)
 		c->image = malloc(CARD_SIZE);
 		if (c->image)
 			memcpy(c->image, (char *)memBase + base, CARD_SIZE);
-		printf(">>> [%s] ROM '%s' at $%06X", c->name, c->rom, base);
+		printf("[%s] ROM '%s' at $%06X", c->name, c->rom, base);
 		if (c->io_size) {
 			expcard_block[base >> CARD_SHIFT] = c;
 			printf(", I/O at $%06X-$%06X", base + c->io_offset,
@@ -568,7 +568,7 @@ void emulatorInit()
 			fprintf(stderr,
 				"SQLUX WARNING: MOUSE = QIMSI and ROMPORT are mutually exclusive, ROMPORT disabled (QIMSI has preference)\n");
 		qimsi_init();
-		printf(">>> [QIMSI] Mouse registers at $FED0-$FEDF\n");
+		printf("[QIMSI] Mouse registers at $FED0-$FEDF\n");
 	} else if (strlen(romport)) {
 		ret = emulatorLoadRom(romdir, romport, QL_ROM_PORT_BASE,
 				      QL_ROM_PORT_SIZE);
@@ -590,7 +590,7 @@ void emulatorInit()
 		ice_check_rom((strlen(romport) || strlen(romim)) ?
 				      (uint8_t *)memBase + QL_ROM_PORT_BASE : NULL,
 			      QL_ROM_PORT_SIZE);
-		printf(">>> [ICE] Mouse at $FFFE/$FFFF\n");
+		printf("[ICE] Mouse at $FFFE/$FFFF\n");
 	} else if (!strcasecmp(mouse, "THOR")) {
 		// The I/O block is the last 8K of the first megabyte: the RAM
 		// must not reach it
@@ -600,11 +600,11 @@ void emulatorInit()
 				THOR_IO_BASE / 1024, RTOP / 1024);
 		} else {
 			thor_init();
-			printf(">>> [THOR] Mouse PIA at $FE040-$FE04F (and every $100 up to $FFF40)\n");
+			printf("[THOR] Mouse PIA at $FE040-$FE04F (and every $100 up to $FFF40)\n");
 		}
 	} else if (!strcasecmp(mouse, "QIMI")) {
 		qimi_init();
-		printf(">>> [QIMI] Mouse registers at $1BF9C, $1BFBC and $1BFBE\n");
+		printf("[QIMI] Mouse registers at $1BF9C, $1BFBC and $1BFBE\n");
 	} else if (strlen(mouse) && strcasecmp(mouse, "QIMSI")) {
 		fprintf(stderr, "SQLUX WARNING: unknown MOUSE type %s\n", mouse);
 	}
@@ -677,7 +677,7 @@ void emulatorInit()
 		}
 		trump_init();
 		trumpAttachDrives();
-		printf(">>> [TRUMPROM] Trump Card: ROM at $10000 (and $C0000 until used), WD1772 at $1C000, drive control at $1E000\n");
+		printf("[TRUMPROM] Trump Card: ROM at $10000 (and $C0000 until used), WD1770 at $1C000, drive control at $1E000\n");
 	}
 
 	/* keep the ROMs as loaded, for emulatorReset() */
@@ -697,7 +697,7 @@ void emulatorInit()
 
 	if (emulatorOptionInt("qictmodule")) {
 		qict_init();
-		printf(">>> [QICTMODULE] 1K RAM at $000000, latch at $3FE\n");
+		printf("[QICTMODULE] 1K RAM at $000000, latch at $3FE\n");
 	}
 	qliontDropsQsound(); /* RTOP may be lower now */
 	if (emulatorOptionInt("qliont_ay")) {
@@ -708,7 +708,7 @@ void emulatorInit()
 				QLIONT_AY_BASE, RTOP / 1024);
 		} else {
 			qliont_ay_mapped = 1;
-			printf(">>> [QLIONT_AY] AY-3-8910 at $80002A (control) and $800028 (data)\n");
+			printf("[QLIONT_AY] AY-3-8910 at $80002A (control) and $800028 (data)\n");
 		}
 	}
 

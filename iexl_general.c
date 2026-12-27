@@ -6,7 +6,7 @@
 
 #include "QL68000.h"
 #include "debug.h"
-#include "SDL2screen.h"
+#include "SDL3screen.h"
 #include "memaccess.h"
 #include "mmodes.h"
 #include "unixstuff.h"
@@ -171,13 +171,21 @@ void ProcessInterrupts(void)
 	  usp=(*m68k_sp);
 	  (*m68k_sp)=ssp;
 	}
+      uint64_t t0 = ql_cycles;
+      uw32 ret = (Ptr)pc-(Ptr)memBase;
       ql_cycles += cyc_interrupt;
+      if (zx_contention)
+        zx8301_irq(t0);
       hw_trace_irq_taken[pendingInterrupt & 7]++;
       ExceptionIn(24+pendingInterrupt);
-      WriteLong((*m68k_sp)-4,(Ptr)pc-(Ptr)memBase);
+      /* stacked in the order of the 68000: PC low, SR, PC high */
+      WriteWord((*m68k_sp)-2,(uw16)ret);
+      WriteWord((*m68k_sp)-6,GetSR());
+      WriteWord((*m68k_sp)-4,(uw16)(ret>>16));
       (*m68k_sp)-=6;
-      WriteWord(*m68k_sp,GetSR());
       SetPCX(24+pendingInterrupt);
+      if (zx_contention)
+        zx8301_insn_end((uint32_t)((Ptr)pc-(Ptr)memBase));
       iMask=pendingInterrupt;
       /* the request stays while its source is pending (level 2 and 5) */
       ql_irq_accepted(iMask);
@@ -403,6 +411,9 @@ void ExceptionProcessing()
   if(pendingInterrupt!=0 && !doTrace) ProcessInterrupts();
   if(exception!=0)
     {
+      int is_trap;
+      uw32 ret;
+
       if(exception<32 || exception>36) /* tutte le eccezioni
 					  tranne le trap 0-4 */
 	{
@@ -422,10 +433,16 @@ void ExceptionProcessing()
 	  (*m68k_sp)=ssp;
 	}
       ExceptionIn(exception);
+      is_trap = exception >= 32 && exception <= 47;
+      ret = (uintptr_t)pc-(uintptr_t)memBase;
       (*m68k_sp)-=6;
-      WriteLong((*m68k_sp)+2,(uintptr_t)pc-(uintptr_t)memBase);
+      /* stacked in the order of the 68000: PC low, SR, PC high */
+      WriteWord((*m68k_sp)+4,(uw16)ret);
       WriteWord((*m68k_sp),(exception==3)? saved_sr : GetSR());
+      WriteWord((*m68k_sp)+2,(uw16)(ret>>16));
       SetPCX(exception);
+      if (zx_contention && is_trap)
+        zx8301_insn_end((uint32_t)((Ptr)pc-(Ptr)memBase));
       if(exception==3) /* address error */
 	{
 	  (*m68k_sp)-=8;
@@ -501,13 +518,19 @@ void ExecuteLoop(void)  /* fetch and dispatch loop */
 #endif
 
       uint64_t t0 = ql_cycles;
+      unsigned extra = 0;
       code = RW(pc++) & 0xffff;
       ql_cycles += cyc_table[code];
-      if (cyc_kind[code])
-        ql_cycles += cycles_extra((uw16)code);
+      if (cyc_kind[code]) {
+        extra = cycles_extra((uw16)code);
+        ql_cycles += extra;
+      }
       if (zx_contention)
-        zx8301_insn(t0, (uint32_t)((Ptr)pc - (Ptr)memBase) - 2, cyc_pw[code]);
+        zx8301_insn(t0, (uint32_t)((Ptr)pc - (Ptr)memBase) - 2, (uw16)code, extra);
       qlux_table[code]();
+      /* a TRAP ends in ExceptionProcessing(), once its handler is known */
+      if (zx_contention && (exception < 32 || exception > 47))
+        zx8301_insn_end((uint32_t)((Ptr)pc - (Ptr)memBase));
 
       if (ql_cycles >= ql_snapshot_at) {
           ql_snapshot_at = UINT64_MAX;
@@ -535,7 +558,7 @@ void ExecuteLoop(void)  /* fetch and dispatch loop */
    * 68008 has executed all its cycles; firing the frame interrupt here, when
    * the host tick arrives, would cut the frame short. Only at unlimited speed
    * is the host tick the time reference. */
-  if (!speed && SDL_AtomicGet(&doPoll)) dosignal();
+  if (!uqlxSpeed && SDL_GetAtomicInt(&doPoll)) dosignal();
 
   if(extraFlag)
     {
@@ -543,6 +566,16 @@ void ExecuteLoop(void)  /* fetch and dispatch loop */
       ExceptionProcessing();
       if(nInst>0) ExecuteLoop();
     }
+}
+
+/* Execute one instruction, before a pending interrupt is taken */
+void ExecuteOne(void)
+{
+  if((uintptr_t)pc&1) return;
+  exception=0;
+  extraFlag=false;
+  nInst=1;
+  ExecuteLoop();
 }
 
 void ExecuteChunk(long n)       /* execute n emulated 68K istructions */
