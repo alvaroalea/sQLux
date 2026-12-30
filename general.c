@@ -342,6 +342,8 @@ void ql_irq_accepted(int level)
 void FrameInt(void)
 {
 	hw_trace_frame();
+	qimi_poll();
+	thor_poll();
 	/* the frame interrupt is latched on the rising edge of VSYNC */
 	if ((theInt & 8) == 0) {
 		theInt |= 8;
