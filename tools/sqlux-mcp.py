@@ -6,10 +6,12 @@ import base64
 import json
 import os
 import re
+import shlex
 import socket
 import struct
 import subprocess
 import sys
+import time
 import zlib
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -19,6 +21,31 @@ BUTTONS = {"left": 1, "right": 2, "middle": 4}
  PROFILE_START, PROFILE_DUMP, PROFILE_STOP, KEYROW,
  AY_LOG_START, AY_LOG_READ, AY_LOG_STOP) = range(1, 14)
 CLEAR, KEEP, TAKE = range(3)  # after a profile_dump
+
+KEYS = {
+    "a": 0x1c, "b": 0x2c, "c": 0x2b, "d": 0x1e, "e": 0x0c, "f": 0x24, "g": 0x26,
+    "h": 0x1a, "i": 0x12, "j": 0x1f, "k": 0x22, "l": 0x18, "m": 0x2e, "n": 0x06,
+    "o": 0x17, "p": 0x1d, "q": 0x0b, "r": 0x14, "s": 0x23, "t": 0x0e, "u": 0x0f,
+    "v": 0x04, "w": 0x11, "x": 0x03, "y": 0x16, "z": 0x29,
+    "0": 0x0d, "1": 0x1b, "2": 0x09, "3": 0x19, "4": 0x3e, "5": 0x3a, "6": 0x0a,
+    "7": 0x3f, "8": 0x08, "9": 0x10,
+    "f1": 0x39, "f2": 0x3b, "f3": 0x3c, "f4": 0x38, "f5": 0x3d,
+    "up": 0x32, "down": 0x37, "left": 0x31, "right": 0x34,
+    "space": 0x36, "tab": 0x13, "enter": 0x30, "esc": 0x33, "caps": 0x21,
+    "lbracket": 0x20, "rbracket": 0x28, "semicolon": 0x27, "comma": 0x07,
+    "period": 0x2a, "slash": 0x05, "backslash": 0x35, "quote": 0x2f, "pound": 0x2d,
+    "minus": 0x15, "equal": 0x25, "shift": 0x00, "ctrl": 0x01, "alt": 0x02,
+}
+# Characters that are not the name of their key, in the layout of the English ROMs
+CHARS = {
+    " ": "space", "\n": "enter", "-": "minus", "=": "equal", "[": "lbracket",
+    "]": "rbracket", ";": "semicolon", "'": "quote", ",": "comma", ".": "period",
+    "/": "slash", "\\": "backslash", "£": "pound",
+    "_": "shift+minus", "+": "shift+equal", "{": "shift+lbracket", "}": "shift+rbracket",
+    ":": "shift+semicolon", '"': "shift+quote", "<": "shift+comma", ">": "shift+period",
+    "?": "shift+slash", "|": "shift+backslash", "~": "shift+pound",
+    **{char: f"shift+{digit}" for digit, char in enumerate(")!@#$%^&*(")},
+}
 
 
 def tool(name, description, properties, required=()):
@@ -36,6 +63,20 @@ def tool(name, description, properties, required=()):
 
 TOOLS = [
     tool(
+        "restart",
+        "Close sQLux and start it again, also when it has already ended. The machine "
+        "boots from the beginning and what was in its memory is lost. Without "
+        "arguments it repeats the last command line.",
+        {
+            "ini": {
+                "type": "string", "minLength": 1,
+                "description": "Configuration file (ROM, disks...) to use from now on "
+                               "instead of the current one. A relative path starts at "
+                               "the working directory of sQLux",
+            },
+        },
+    ),
+    tool(
         "press_key",
         "Press and release a mapped SDL key in sQLux. Names include F1, Return, "
         "Space, Left and A. Supply Shift explicitly for uppercase letters.",
@@ -48,6 +89,23 @@ TOOLS = [
             "hold_ms": {"type": "integer", "minimum": 20, "maximum": 1000, "default": 100},
         },
         ("key",),
+    ),
+    tool(
+        "type_text",
+        "Type a text in sQLux, one key after another. It has ASCII letters, digits, "
+        "symbols (not the backquote), £, and newlines, that press ENTER. The keys are "
+        "those of the English ROMs, and CAPS LOCK must be off. If some character "
+        "cannot be typed it is an error and nothing is typed.",
+        {
+            "text": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "enter": {"type": "boolean", "default": False,
+                      "description": "Press ENTER at the end"},
+            "hold_ms": {"type": "integer", "minimum": 20, "maximum": 1000, "default": 100,
+                        "description": "Time that each key is held"},
+            "gap_ms": {"type": "integer", "minimum": 0, "maximum": 1000, "default": 100,
+                       "description": "Time between a key and the next one"},
+        },
+        ("text",),
     ),
     tool(
         "read_memory",
@@ -171,6 +229,36 @@ TOOLS = [
 ]
 
 
+def key_codes(name):
+    """The code of each key in a name such as a, shift+a or 0x36."""
+    codes = []
+    for part in name.lower().split("+"):
+        # "5" is the key with that digit, not a code
+        code = KEYS.get(part)
+        if code is None:
+            try:
+                code = int(part, 0)
+            except ValueError:
+                raise ValueError(f"unknown key: {part}") from None
+        codes.append(code)
+    return codes
+
+
+def text_codes(text):
+    """The codes to press together for each character of a text."""
+    keys, unknown = [], []
+    for char in text:
+        if char in CHARS:
+            keys.append(key_codes(CHARS[char]))
+        elif char.isascii() and char.isalnum():
+            keys.append(key_codes("shift+" + char if char.isupper() else char))
+        elif char not in unknown:
+            unknown.append(char)
+    if unknown:
+        raise ValueError("These characters cannot be typed: " + " ".join(map(repr, unknown)))
+    return keys
+
+
 def receive(channel, length):
     data = bytearray(length)
     remaining = memoryview(data)
@@ -201,12 +289,17 @@ UNAVAILABLE = {
 
 class Emulator:
     def __init__(self, command, cwd):
+        self.base = self.command = command
+        self.cwd = cwd
+        self.launch()
+
+    def launch(self):
         self.channel, child = socket.socketpair()
         try:
             with child:
                 self.process = subprocess.Popen(
-                    command,
-                    cwd=cwd,
+                    self.command,
+                    cwd=self.cwd,
                     env={**os.environ, "SQLUX_MCP_FD": str(child.fileno())},
                     pass_fds=(child.fileno(),),
                     stdin=subprocess.DEVNULL,
@@ -216,6 +309,21 @@ class Emulator:
             self.channel.close()
             raise
         self.channel.settimeout(15)
+
+    def restart(self, ini=None):
+        command = self.command
+        if ini is not None:
+            if not os.path.isfile(os.path.join(self.cwd or "", ini)):
+                raise ValueError(f"There is no configuration file {ini}")
+            command = [*self.base, "-f", ini]  # the last -f is the one that counts
+        self.close()
+        self.command = command
+        try:
+            self.launch()
+        except OSError as error:
+            raise ValueError(f"Could not launch sQLux: {error}") from error
+        # Answered when the QL is running: a wrong configuration ends before
+        self.request(MEMORY, 0, 1)
 
     def close(self):
         self.channel.close()
@@ -238,7 +346,13 @@ class Emulator:
             data = receive(self.channel, length)
         except OSError as error:
             self.channel.close()
-            raise ValueError(f"sQLux connection failed: {error}") from error
+            try:
+                code = self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                message = f"sQLux connection failed: {error}"
+            else:
+                message = f"sQLux has ended (exit code {code})"
+            raise ValueError(message + ". Call restart to start it again") from error
         if status == 1:
             raise ValueError(INVALID.get(operation, "Memory range is outside the emulated backing store"))
         if status:
@@ -293,6 +407,30 @@ def call_tool(emulator, name, args):
     if (not isinstance(args, dict) or args.keys() - schema["properties"].keys()
             or set(schema["required"]) - args.keys()):
         raise ValueError("Invalid tool arguments")
+
+    if name == "restart":
+        ini = args.get("ini")
+        if "ini" in args and (not isinstance(ini, str) or not ini or "\0" in ini):
+            raise ValueError("ini must be the path of a file")
+        emulator.restart(ini)
+        return text_result("sQLux started: " + shlex.join(emulator.command))
+
+    if name == "type_text":
+        text = args["text"]
+        if not isinstance(text, str) or not 1 <= len(text) <= 1000:
+            raise ValueError("text must have from 1 to 1000 characters")
+        enter = boolean(args.get("enter", False), "enter")
+        hold = integer(args.get("hold_ms", 100), 20, 1000, "hold_ms") / 1000
+        gap = integer(args.get("gap_ms", 100), 0, 1000, "gap_ms") / 1000
+        keys = text_codes(text + "\n" if enter else text)
+        for codes in keys:
+            for code in codes:
+                emulator.request(KEYROW, code, 1)
+            time.sleep(hold)
+            for code in reversed(codes):
+                emulator.request(KEYROW, code, 0)
+            time.sleep(gap)
+        return text_result(f"Typed {len(keys)} keys")
 
     if name == "press_key":
         key = args["key"]

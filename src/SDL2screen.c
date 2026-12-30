@@ -1899,8 +1899,12 @@ static bool QLSDProcessKey(SDL_Keysym *keysym, int pressed)
  * matrix: 8 * (7 - row) + column), so several keys can be held at once. */
 void QLSDLMCPKeyrow(int code, int press)
 {
-	if (press && !ipc_lle_active())
-		queueKey(0, code, 0);
+	/* SHIFT, CTRL and ALT (codes 0 to 2) only modify the other keys */
+	if (press && !ipc_lle_active() && code > 2) {
+		unsigned held = sdl_keyrow[7];
+		queueKey(QLSDLKeyModifiers() | (held & 1) << 2 | (held & 2) |
+				 (held & 4) >> 2, code, 0);
+	}
 	SDLQLKeyrowChg(code, press);
 }
 

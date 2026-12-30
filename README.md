@@ -38,7 +38,9 @@ regular SDL renderer with shaders disabled.
 
 | Tool | Input and result |
 | --- | --- |
+| `restart` | Close sQLux and start it again, also when it has already ended. Optional `ini`: the configuration file to use from now on, relative to `--cwd`. Without it, the last command line is repeated. The executable cannot be changed: to compare two builds, add a server entry for each one. |
 | `press_key` | Press and release an SDL key name, such as `F1`, `Return` or `A`. Use `modifiers` for any combination of `shift`, `ctrl` and `alt`. The default hold is 100 ms. |
+| `type_text` | Type a `text` of up to 1,000 characters, with ENTER at the end if `enter` is true. Capitals and symbols are typed with SHIFT, with the keyboard layout of the English ROMs, and a newline is ENTER. If a character cannot be typed, nothing is. `hold_ms` and `gap_ms` (100 by default) are the time that each key is held and the time between keys. |
 | `read_memory` | Read 1–65,536 bytes at a decimal or hex QL address, such as `"0x20000"`. Returns base64-encoded raw backing bytes. Reads bypass memory-mapped I/O handlers. |
 | `read_screen_memory` | Return the active screen buffer as base64 with its address, byte length, dimensions, stride, display mode and blanking state. |
 | `capture_screen` | Return the latest completed guest video frame as a native-resolution PNG. Screen data is available after the guest starts drawing frames. |

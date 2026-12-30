@@ -11,7 +11,7 @@ Steps (times in seconds):
   until:T            wait until T seconds after the start of the emulator
   key:K[:HOLD[:GAP]] press and release a key (0.25 down, 0.4 after it)
   down:K  up:K       press or release a key
-  type:TEXT          type letters, digits, spaces and . , _ - ; ends without ENTER
+  type:TEXT          type letters, digits and symbols (not `), without ENTER at the end
   move:DX,DY         move the mouse
   buttons:B          hold mouse buttons: left,right,middle (empty = none)
   shot:FILE.png      the screen as an image
@@ -49,22 +49,6 @@ import sys
 import threading
 import time
 
-KEYS = {
-    "a": 0x1c, "b": 0x2c, "c": 0x2b, "d": 0x1e, "e": 0x0c, "f": 0x24, "g": 0x26,
-    "h": 0x1a, "i": 0x12, "j": 0x1f, "k": 0x22, "l": 0x18, "m": 0x2e, "n": 0x06,
-    "o": 0x17, "p": 0x1d, "q": 0x0b, "r": 0x14, "s": 0x23, "t": 0x0e, "u": 0x0f,
-    "v": 0x04, "w": 0x11, "x": 0x03, "y": 0x16, "z": 0x29,
-    "0": 0x0d, "1": 0x1b, "2": 0x09, "3": 0x19, "4": 0x3e, "5": 0x3a, "6": 0x0a,
-    "7": 0x3f, "8": 0x08, "9": 0x10,
-    "f1": 0x39, "f2": 0x3b, "f3": 0x3c, "f4": 0x38, "f5": 0x3d,
-    "up": 0x32, "down": 0x37, "left": 0x31, "right": 0x34,
-    "space": 0x36, "tab": 0x13, "enter": 0x30, "esc": 0x33, "caps": 0x21,
-    "lbracket": 0x20, "rbracket": 0x28, "semicolon": 0x27, "comma": 0x07,
-    "period": 0x2a, "slash": 0x05, "backslash": 0x35, "quote": 0x2f, "pound": 0x2d,
-    "minus": 0x15, "equal": 0x25, "shift": 0x00, "ctrl": 0x01, "alt": 0x02,
-}
-CHARS = {" ": "space", ".": "period", ",": "comma", "-": "minus", "_": "shift+minus",
-         "=": "equal", ";": "semicolon", "/": "slash", "'": "quote", '"': "shift+quote"}
 HERE = os.path.dirname(os.path.realpath(__file__))
 POLL = 0.2
 ALL = 0x80000
@@ -93,21 +77,6 @@ def default_sqlux():
         if path and os.path.exists(path):
             return os.path.abspath(path)
     raise FileNotFoundError("sqlux not found; give it with --sqlux or SQLUX")
-
-
-def key_codes(name):
-    """The code of each key in a name such as a, shift+a or 0x36."""
-    codes = []
-    for part in name.lower().split("+"):
-        # "5" is the key with that digit, not a code
-        code = KEYS.get(part)
-        if code is None:
-            try:
-                code = int(part, 0)
-            except ValueError:
-                raise ValueError(f"unknown key: {part}") from None
-        codes.append(code)
-    return codes
 
 
 def mouse_script(text):
@@ -269,18 +238,18 @@ class Run:
                     raise TimeoutError(f"no {what} after {limit:g} s")
                 self.events.wait(min(left, POLL))
 
-    def down(self, name):
-        for code in key_codes(name):
+    def down(self, codes):
+        for code in codes:
             self.call("key_event", code=code, pressed=True)
 
-    def up(self, name):
-        for code in reversed(key_codes(name)):
+    def up(self, codes):
+        for code in reversed(codes):
             self.call("key_event", code=code, pressed=False)
 
-    def key(self, name, hold=0.25, gap=0.4):
-        self.down(name)
+    def key(self, codes, hold=0.25, gap=0.4):
+        self.down(codes)
         self.wait(hold)
-        self.up(name)
+        self.up(codes)
         self.wait(gap)
 
     def step(self, text):
@@ -291,15 +260,14 @@ class Run:
         elif what == "until":
             self.wait(self.start + float(arg) - time.monotonic())
         elif what == "key":
-            self.key(fields[0], *map(float, fields[1:3]))
+            self.key(self.mcp.key_codes(fields[0]), *map(float, fields[1:3]))
         elif what == "down":
-            self.down(arg)
+            self.down(self.mcp.key_codes(arg))
         elif what == "up":
-            self.up(arg)
+            self.up(self.mcp.key_codes(arg))
         elif what == "type":
-            for char in arg:
-                name = CHARS.get(char, char)
-                self.key("shift+" + name if name.isupper() else name, 0.1, 0.1)
+            for codes in self.mcp.text_codes(arg):
+                self.key(codes, 0.1, 0.1)
         elif what == "move":
             dx, dy = map(int, arg.split(","))
             self.call("mouse_move", dx=dx, dy=dy)
