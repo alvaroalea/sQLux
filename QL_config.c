@@ -284,7 +284,9 @@ int LoadMainRom(void) /* load and modify QL ROM */
 					   0x9802);
 			}
 
-			PatchKeyTrans();
+			/* Only the high level IPC translates the keys itself */
+			if (!ipc_lle_active())
+				PatchKeyTrans();
 		}
 
 		p = InstallQemlRom();
