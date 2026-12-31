@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 ### Added
+- `DEVICE = name,file,native` takes microdrive cartridge images too, for reading and writing, at once and with any device name: QLAY (`.mdv`, with the sectors in any order), MDI and the `Mdv*Dump` files of Q-emulator. The format is found from the contents. The type and data space of the programs are taken from the header at the start of each file, where the ROM leaves them, and new blocks are placed 13 sectors apart, so that the cartridge is still good for a real QL
 - Sub-directories on the native disk images (`.img`, QL5A/QL5B) and on QXL.WIN files (`.win`) with TK2 or any level 2 driver: `MAKE_DIR` (FS.MKDIR), `RENAME` (FS.RENAME, also moving a file or a directory with its contents to another directory), and `DELETE` of empty directories. Files can be created in nested directories of floppies, which only worked in the root before, and the floppy file numbers are kept in the directory entry like a level 2 system does
 - `MOUSE = THOR` option: CST Thor mouse port, an MC6821 PIA at $FE040 (registers every 4 bytes, repeated in every 256 byte page of the last 8K, so $FF40 as used by ICE works; PA6 = 1 is left, PA7 = 1 is down) with three buttons, pulse and direction signals for each axis and the ZX8302 external interrupt, following the Thor expansion board schematic. Only enabled if RAMTOP is below 1016
 - `MOUSE = ICE` option: Eidersoft mICE bus mouse (3 buttons, quadrature signals) read at $FFFE/$FFFF of the ROM port cartridge. ROMPORT is kept; a warning is printed if the ROM is not the original mICE_21.rom
@@ -40,6 +41,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `ZX8301_CONTENTION`: the frame interrupt is taken after the running instruction only if it arrives before the last prefetch of that instruction; otherwise one more instruction runs first, as measured on a real QL
 
 ### Fixed
+- Native disk images: writing to a full disk returns `drive full` also when a part of the data did fit; before, `SAVE` and `SBYTES` left the file cut without an error
+- Native disk images: the version number of a file is not changed when it is open for reading only (`COPY` of TK2 did it with its source), and creating, overwriting or deleting files in a read only image is an error instead of being lost
 - QXL.WIN: a file created in a directory that already existed (made by a real QL) was put in the root, and was not found afterwards when it came after the directory in the root
 - With TK2, `DELETE` of a file that does not exist hung the emulator: TK2 reads A2 after the failed trap and the OS left there the pointer to the device driver, whose first word is never zero. A2 now comes back pointing at a zero word
 - Host directories (`DEVICE` without `qdos-fs`): `DELETE` removes empty directories and reports a directory with files in it as in use instead of ignoring the error
