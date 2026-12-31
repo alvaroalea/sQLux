@@ -216,6 +216,7 @@ add_executable(
   ipc.c
   mcs48.c
   mdv.c
+  mdvimg.c
   memaccess.c
   mmodes.c
   pty.c

@@ -20,6 +20,7 @@
 #include <ctype.h>
 
 #include "QDisk.h"
+#include "mdvimg.h"
 #include "QFilesPriv.h"
 #include "QL.h"
 #include "QL_config.h"
@@ -173,7 +174,13 @@ struct FLP_FCB {
 	short fatSectors;
 	Cond isValid;
 	/*Cond		isDisk;   */
-	enum DISK_TYPE { floppyDD, floppyHD, qlwa } DiskType;
+	enum DISK_TYPE { floppyDD, floppyHD, qlwa, cartridge } DiskType;
+
+	/* microdrive cartridge images only */
+	struct mdvimg img;
+	int dirLen; /* length of the directory, header included */
+	FileNum hdrFile; /* file of the header in lastSector... */
+	Cond hdrInDir; /* ...and which one of its two headers it is */
 };
 
 struct FLP_FCB *curr_flpfcb;
@@ -281,8 +288,15 @@ int is_qlwa()
 	return (curr_flpfcb->DiskType == qlwa);
 }
 
+static int is_mdv(void)
+{
+	return (curr_flpfcb->DiskType == cartridge);
+}
+
 int sect_per_cluster()
 {
+	if (is_mdv())
+		return 1;
 	if (curr_flpfcb->DiskType == qlwa)
 		return (QWA_SPC(curr_flpfcb->qdh));
 	else
@@ -306,11 +320,147 @@ FileNum root_fn()
 
 int root_flen()
 {
+	if (is_mdv())
+		return curr_flpfcb->dirLen;
 	if (curr_flpfcb->DiskType == qlwa)
 		return (QWA_RLEN(curr_flpfcb->qdh));
 	else
 		return (QDH_DIREOFBL(curr_flpfcb->qdh) << 9) +
 		       (QDH_DIREOFBY(curr_flpfcb->qdh));
+}
+
+/*
+ * ---- microdrive cartridges ----
+ *
+ * The image (see mdvimg.c) is a disk of 512 byte sectors, whose sector 0 is
+ * the map: two bytes for each sector, with the number of the file and the
+ * block of it that the sector holds, and the last sector allocated (as an
+ * offset in the map) in the last word. File 0 is the directory; the first
+ * entry in it has its own length, and entry n is the one of file n.
+ *
+ * The first 64 bytes of each file are its header, and unlike in the floppies
+ * they are used: the ROM leaves the type and the data space of the programs
+ * only there, not in the directory. See MdvFileHeader() and RewriteHeader().
+ */
+
+#define MDV_MAP 0xf8 /* the map itself */
+#define MDV_FREE 0xfd
+#define MDV_BAD 0xfe
+#define MDV_MAXFILE 0xf0
+/* sectors from a block to the next one, for the tape to be read in a turn */
+#define MDV_STEP 13
+
+#define MDV_FILE(_s) (((uw8 *)curr_flpfcb->buffer)[2 * (_s)])
+#define MDV_BLOCK(_s) (((uw8 *)curr_flpfcb->buffer)[2 * (_s) + 1])
+
+static int MdvPresent(int sector)
+{
+	return curr_flpfcb->img.pos[sector] >= 0;
+}
+
+static int MdvFindBlock(int file, int block)
+{
+	int i;
+
+	if (file < 0 || file > MDV_MAXFILE || block < 0 || block > 0xff)
+		return -1;
+	for (i = 1; i < MDVIMG_SECTORS; i++)
+		if (MDV_FILE(i) == file && MDV_BLOCK(i) == block)
+			return i;
+	return -1;
+}
+
+static int MdvFree(void)
+{
+	int i, n = 0;
+
+	for (i = 1; i < MDVIMG_SECTORS; i++)
+		if (MDV_FILE(i) == MDV_FREE && MdvPresent(i))
+			n++;
+	return n;
+}
+
+static int MdvGood(void)
+{
+	int i, n = 0;
+
+	for (i = 0; i < MDVIMG_SECTORS; i++)
+		if (MDV_FILE(i) < MDV_BAD && MdvPresent(i))
+			n++;
+	return n;
+}
+
+static void MdvSetMap(int sector, int file, int block)
+{
+	MDV_FILE(sector) = file;
+	MDV_BLOCK(sector) = block;
+	curr_flpfcb->si->changed = true;
+}
+
+/* sector for a new block of a file, or -1 if the cartridge is full */
+static int MdvAllocate(int file, int block)
+{
+	int n = curr_flpfcb->img.sectors;
+	int s, i;
+
+	if (block > 0xff)
+		return -1;
+	s = block > 0 ? MdvFindBlock(file, block - 1) : -1;
+	if (s < 0)
+		s = (uw16)RW(curr_flpfcb->buffer + 510) / 2;
+	s = (s % n + n - MDV_STEP % n) % n;
+	for (i = 0; i < n; i++) {
+		if (s != 0 && MDV_FILE(s) == MDV_FREE && MdvPresent(s)) {
+			MdvSetMap(s, file, block);
+			WW(curr_flpfcb->buffer + 510, 2 * s);
+			return s;
+		}
+		s = s ? s - 1 : n - 1;
+	}
+	return -1;
+}
+
+/* free the blocks of a file from FIRST on */
+static void MdvRelease(int file, int first)
+{
+	int i;
+
+	for (i = 1; i < MDVIMG_SECTORS; i++)
+		if (MDV_FILE(i) == file && MDV_BLOCK(i) >= first)
+			MdvSetMap(i, MDV_FREE, 0);
+}
+
+static OSErr MdvLoadMap(void)
+{
+	uw8 dir[512];
+	int s;
+
+	curr_flpfcb->DiskType = cartridge;
+	curr_flpfcb->fatSectors = 1;
+	curr_flpfcb->bufcount = 1 + 9;
+	curr_flpfcb->buffer = (char *)malloc(512 * curr_flpfcb->bufcount);
+	curr_flpfcb->si = (struct sectorInfo *)calloc(
+		curr_flpfcb->bufcount, sizeof(struct sectorInfo));
+	InitDiskTables();
+	curr_flpfcb->si->free = false;
+	curr_flpfcb->si->locked = true;
+	curr_flpfcb->si->fileNum = fat_fn();
+
+	if (mdvimg_read(curr_flpfcb->refNum, &curr_flpfcb->img, 0,
+			curr_flpfcb->buffer) == 0 &&
+	    (s = MdvFindBlock(0, 0)) > 0 &&
+	    mdvimg_read(curr_flpfcb->refNum, &curr_flpfcb->img, s, dir) == 0) {
+		curr_flpfcb->dirLen = RL((uw32 *)dir) & ~63;
+		if (curr_flpfcb->dirLen >= 64 &&
+		    curr_flpfcb->dirLen <= (MDV_MAXFILE + 1) * 64)
+			return 0;
+	}
+
+	printf("%s microdrive image without a good directory\n",
+	       mdvimg_format_name(&curr_flpfcb->img));
+	free(curr_flpfcb->buffer);
+	free(curr_flpfcb->si);
+	return QERR_NI;
 }
 
 static OSErr LoadSector0(void)
@@ -321,6 +471,9 @@ static OSErr LoadSector0(void)
 	char buffer[512];
 
 	e = DiskRead(curr_flpfcb->refNum, buffer, 512, 0);
+	if (e == 0 && QDH_ID(buffer) != (('Q' << 8) | 'L') &&
+	    mdvimg_open(curr_flpfcb->refNum, &curr_flpfcb->img) > 0)
+		return MdvLoadMap();
 	if (e == 0) {
 		if (QDH_ID(buffer) != (('Q' << 8) | 'L'))
 			return QERR_NI;
@@ -504,6 +657,7 @@ OSErr QFOpenDisk(struct mdvFile *f)
 	     or is already freed
 	  */
 
+			close(fd);
 			free(curr_flpfcb);
 			curr_flpfcb = qdevs[fs].flpp[drnum] = NULL;
 
@@ -583,6 +737,10 @@ static OSErr LoadLogSector(int sector, Ptr p)
 	if (curr_flpfcb->buffer == nil)
 		return ERR_UNINITIALIZED_DISK;
 
+	if (is_mdv())
+		return mdvimg_read(curr_flpfcb->refNum, &curr_flpfcb->img,
+				   sector, p) < 0 ? QERR_BM : 0;
+
 	if (curr_flpfcb->DiskType == qlwa) {
 		return DiskRead(curr_flpfcb->refNum, p, 512, sector * 512);
 	} else {
@@ -624,6 +782,16 @@ static OSErr WriteLogSector(int sector, Ptr p)
 
 	if (curr_flpfcb->buffer == nil)
 		return ERR_UNINITIALIZED_DISK;
+
+	if (is_mdv()) {
+		if (curr_flpfcb->readonly)
+			return QERR_RO;
+		if (mdvimg_write(curr_flpfcb->refNum, &curr_flpfcb->img, sector,
+				 p, MDV_FILE(sector), MDV_BLOCK(sector)) == 0)
+			return 0;
+		perror("could not write to the microdrive image");
+		return QERR_BM;
+	}
 
 	if (curr_flpfcb->DiskType == qlwa) {
 		return DiskWrite(curr_flpfcb->refNum, p, 512, sector * 512);
@@ -718,6 +886,9 @@ static OSErr WriteBlock0(void)
 	int i;
 	OSErr e = 0;
 
+	if (is_mdv() && !curr_flpfcb->si->changed)
+		return 0;
+
 	for (i = 1; i < curr_flpfcb->fatSectors && e == 0; i++) {
 		e = WriteLogSector(i, curr_flpfcb->buffer + ((long)i << 9));
 		curr_flpfcb->si[i].changed = false;
@@ -809,6 +980,13 @@ static int FileBlockSector(FileNum fileNum, int sector)
 	register w16 i, n;
 	int res;
 	w16 w;
+
+	if (is_mdv()) {
+		res = MdvFindBlock(fileNum.file, sector);
+		if (res < 0)
+			gError = ERR_NO_FILE_BLOCK;
+		return res;
+	}
 
 	if (curr_flpfcb->DiskType == qlwa) {
 		res = QLWA_GetFileSectNum(fileNum, sector);
@@ -929,6 +1107,15 @@ static Ptr GetFreeBlock(FileNum fileNum, w16 block)
 	if (curr_flpfcb->DiskType == qlwa)
 		return QLWA_GetFreeBlock(fileNum, block);
 
+	if (is_mdv()) {
+		int s = MdvAllocate(fileNum.file, block);
+
+		if (s > 0)
+			return GetSector(s, fileNum);
+		gError = QERR_DF;
+		return nil;
+	}
+
 	if (QDH_FREE(curr_flpfcb->qdh) >= 1) {
 		n = (QDH_TOTAL(curr_flpfcb->qdh) / QDH_SPB(curr_flpfcb->qdh)) >>
 		    1;
@@ -999,6 +1186,8 @@ static OSErr KillFile(FileNum fileNum)
 
 	if (curr_flpfcb->DiskType == qlwa) {
 		return QLWA_KillFile(fileNum);
+	} else if (is_mdv()) {
+		MdvRelease(fileNum.file, 0);
 	} else {
 		n = (QDH_TOTAL(curr_flpfcb->qdh) / QDH_SPB(curr_flpfcb->qdh)) >>
 		    1;
@@ -1033,6 +1222,12 @@ OSErr KillFileTail(FileNum fileNum, int nBlock)
 
 	if (curr_flpfcb->DiskType == qlwa)
 		return QLWA_KillFileTail(fileNum, nBlock);
+
+	if (is_mdv()) {
+		/* block 0 stays, it has the header */
+		MdvRelease(fileNum.file, max(nBlock, 1));
+		return WriteBlock0();
+	}
 
 	n = (QDH_TOTAL(curr_flpfcb->qdh) / QDH_SPB(curr_flpfcb->qdh)) >> 1;
 
@@ -1081,6 +1276,39 @@ static Ptr GetFileSector(FileNum fileNum, int sector)
 
 /* directory */
 
+static struct fileHeader *DirEntry(FileNum dirFn, int i);
+
+/*
+ * Header of a file in a cartridge: the one at the start of the file, unless
+ * it is not there or it is from another file; then the one in the directory.
+ */
+static struct fileHeader *MdvFileHeader(FileNum fn)
+{
+	struct fileHeader *h;
+	uw8 entry[64];
+	Ptr p = nil;
+
+	curr_flpfcb->lastSector = nil;
+	h = DirEntry(root_fn(), fn.entrynum);
+	if (h == nil)
+		return nil;
+	BlockMoveData(h, entry, 64);
+
+	if (fn.file > 0)
+		p = GetFileSector(fn, 0);
+	curr_flpfcb->hdrFile = fn;
+	curr_flpfcb->hdrInDir = p == nil ||
+				memcmp(p + _fname, entry + _fname,
+				       2 + min((uw16)RW(entry + _fname), 36));
+	if (curr_flpfcb->hdrInDir) {
+		gError = 0;
+		p = (Ptr)DirEntry(root_fn(), fn.entrynum);
+	} else /* the ROM takes the length from the directory */
+		SET_FLEN(p, RL((uw32 *)entry));
+	curr_flpfcb->lastSector = p;
+	return (struct fileHeader *)p;
+}
+
 struct fileHeader *GetFileHeader(FileNum fileNum)
 {
 	Ptr p;
@@ -1088,6 +1316,9 @@ struct fileHeader *GetFileHeader(FileNum fileNum)
 
 	if (fileNum.file < 0)
 		CustomErrorAlert("Bad file number in GetFileHeader");
+
+	if (is_mdv())
+		return MdvFileHeader(fileNum);
 
 #if 0
   if (curr_flpfcb->DiskType==qlwa)
@@ -1122,6 +1353,28 @@ void RewriteHeader(void)
 	FileNum fn;
 
 	fn.dir = fn.file = 0;
+	if (is_mdv() && curr_flpfcb->lastSector != nil) {
+		/* the two headers of the file are always written alike */
+		uw8 header[64];
+		Ptr p;
+
+		BlockMoveData(curr_flpfcb->lastSector, header, 64);
+		PutSector(curr_flpfcb->lastSector);
+		if (curr_flpfcb->hdrInDir)
+			p = curr_flpfcb->hdrFile.file > 0 ?
+				    GetFileSector(curr_flpfcb->hdrFile, 0) :
+				    nil;
+		else
+			p = (Ptr)DirEntry(root_fn(),
+					  curr_flpfcb->hdrFile.entrynum);
+		if (p != nil) {
+			BlockMoveData(header, p, 64);
+			PutSector(p);
+		}
+		gError = 0;
+		curr_flpfcb->lastSector = nil;
+		return;
+	}
 	if (curr_flpfcb->lastSector != nil) {
 		PutSector(curr_flpfcb->lastSector);
 		curr_flpfcb->lastSector = nil;
@@ -1242,7 +1495,7 @@ static FileNum DirScan(uw8 *name, FileNum DirFn, int isdir, int *nlen)
 		if (!qn_prefix_eq(name + 2, (uw8 *)REF_FNAME(h) + 2, el))
 			continue;
 
-		if (GET_FTYP(h) == 255) {
+		if (GET_FTYP(h) == 255 && !is_mdv()) {
 			/* "dir_" opens the directory, FS2 semantics */
 			if (el == l - 1 && name[2 + el] == '_') {
 				*nlen = el;
@@ -1336,8 +1589,13 @@ static void FloppyUsedNums(void)
 	uw8 *p = (uw8 *)(curr_flpfcb->buffer + 96);
 	int i, n;
 
-	n = (QDH_TOTAL(curr_flpfcb->qdh) / QDH_SPB(curr_flpfcb->qdh)) >> 1;
 	memset(flp_used, 0, sizeof(flp_used));
+	if (is_mdv()) {
+		for (i = 1; i < MDVIMG_SECTORS; i++)
+			flp_used[MDV_FILE(i)] = 1;
+		return;
+	}
+	n = (QDH_TOTAL(curr_flpfcb->qdh) / QDH_SPB(curr_flpfcb->qdh)) >> 1;
 	for (i = 0; i < n; i++, p += 6) {
 		if (p[0] != 0xfd)
 			flp_used[((int)p[0] << 4) | (p[1] >> 4)] = 1;
@@ -1423,10 +1681,13 @@ static OSErr AllocDirEntry(FileNum dirFn, int *slot)
 
 	if (flproot && flp_used[n])
 		return QERR_DF;
+	if (is_mdv() && n > MDV_MAXFILE)
+		return QERR_DF;
 
 	blockEntries = sect_per_cluster() << 3; /* SPC*512/64 */
 	if ((n % blockEntries) == 0) { /* search ended on cluster boundary ?*/
-		if (is_qlwa() ? QWA_FC(curr_flpfcb->qdh) < 2 :
+		if (is_mdv() ? MdvFree() < 2 :
+		    is_qlwa() ? QWA_FC(curr_flpfcb->qdh) < 2 :
 				      QDH_FREE(curr_flpfcb->qdh) <
 					      2 * QDH_SPB(curr_flpfcb->qdh))
 			return QERR_DF;
@@ -1448,7 +1709,14 @@ static OSErr AllocDirEntry(FileNum dirFn, int *slot)
 	PutSector(p); /* mark as changed */
 	curr_flpfcb->si->changed = true;
 
-	if (dirFn.file == root_fn().file) {
+	if (is_mdv()) {
+		curr_flpfcb->dirLen = (n + 1) << 6;
+		hh = DirEntry(dirFn, 0);
+		if (hh == nil)
+			return gError;
+		SET_FLEN(hh, curr_flpfcb->dirLen);
+		PutSector((Ptr)hh);
+	} else if (dirFn.file == root_fn().file) {
 		if (is_qlwa())
 			QWA_SETRLEN(curr_flpfcb->qdh, (n + 1) << 6);
 		else {
@@ -1482,7 +1750,11 @@ static OSErr CreateNewFile(struct mdvFile *f)
 	if (l > MAX_QNAME)
 		return QERR_BN;
 
-	if (is_qlwa() ? QWA_FC(curr_flpfcb->qdh) < 1 :
+	if (curr_flpfcb->readonly)
+		return QERR_RO;
+
+	if (is_mdv() ? MdvFree() < 1 :
+	    is_qlwa() ? QWA_FC(curr_flpfcb->qdh) < 1 :
 			      QDH_FREE(curr_flpfcb->qdh) < 1)
 		return QERR_DF;
 
@@ -1533,7 +1805,18 @@ static OSErr CreateNewFile(struct mdvFile *f)
 	SET_FDTBAC(h, time);
 	SET_FDUPDT(h, time);
 	SET_REF(f, (unsigned)time);
-	SetEntryFileNum(fn0, h, slot, fe.file);
+	if (is_mdv()) {
+		/* and the header at the start of the file */
+		uw8 header[64];
+
+		BlockMoveData(h, header, 64);
+		PutSector((Ptr)h);
+		h = (struct fileHeader *)GetFileSector(fe, 0);
+		if (h == nil)
+			goto errore;
+		BlockMoveData(header, h, 64);
+	} else
+		SetEntryFileNum(fn0, h, slot, fe.file);
 
 	PutSector((Ptr)h); /* write back directory */
 errore:
@@ -1643,7 +1926,7 @@ static OSErr QWrite(struct mdvFile *f, Ptr p, uw32 *n)
 			e = gError;
 	}
 
-	return (*n > 0 ? 0 : e);
+	return e; /* also if only a part was written, as the drive is full */
 }
 
 static OSErr QRead(struct mdvFile *f, Ptr p, uw32 *n, Cond lf, w32 *an)
@@ -1809,7 +2092,7 @@ static OSErr QDiskRename(struct mdvFile *f)
 	if (h == nil)
 		return gError ? gError : QERR_BM;
 	BlockMoveData(h, hdr, 64);
-	isdirf = hdr[5] == 255;
+	isdirf = hdr[5] == 255 && !is_mdv();
 	ol = (uw16)RW((uw16 *)(hdr + 14));
 	if (ol > MAX_QNAME)
 		ol = MAX_QNAME;
@@ -2010,7 +2293,11 @@ OSErr QDiskIO(struct mdvFile *f, short op)
 		/* printf("File %x Pos %d, File len %d\n",f,GET_POS(f),GET_EOF(f)); */
 		break;
 	case 0x45: /* medium information */
-		if (is_qlwa()) {
+		if (is_mdv()) {
+			reg[1] = ((w32)MdvFree() << 16) + MdvGood();
+			for (i = 0; i < 10; i++)
+				WriteByte(aReg[1]++, curr_flpfcb->img.name[i]);
+		} else if (is_qlwa()) {
 			reg[1] = ((w32)QWA_FC(curr_flpfcb->qdh) << 16) *
 					 sect_per_cluster() +
 				 QWA_CC(curr_flpfcb->qdh) * sect_per_cluster();
@@ -2157,6 +2444,10 @@ OSErr QDiskIO(struct mdvFile *f, short op)
 		*reg = QDiskRename(f);
 		break;
 	case 77: /* FS.MKDIR : turn the new, empty file into a directory */
+		if (is_mdv()) {
+			*reg = QERR_NI;
+			break;
+		}
 		if (GET_EOF(f) > 64) {
 			*reg = QERR_BP;
 			break;
@@ -2182,6 +2473,11 @@ OSErr QDiskIO(struct mdvFile *f, short op)
 		} else {
 			if (reg[1] == -1) {
 				reg[1] = GET_FVER(h);
+				/* COPY of TK2 also does it with its source */
+				if (curr_flpfcb->readonly ||
+				    GET_KEY(f) == Q_DIR ||
+				    GET_KEY(f) == Q_RDONLY)
+					break;
 				SET_FVER(h, reg[1] + 1);
 			} else
 				SET_FVER(h, reg[1]);
@@ -2200,7 +2496,15 @@ OSErr QDiskIO(struct mdvFile *f, short op)
 		long free, mxs;
 
 		memset((char *)memBase + aReg[1] + 0, -1, 64);
-		if (GET_FILESYS(f) >= 0) {
+		if (is_mdv()) {
+			static char name[11];
+
+			memcpy(name, curr_flpfcb->img.name, 10);
+			for (nl = 10; nl > 0 && name[nl - 1] == ' '; nl--)
+				;
+			name[nl] = 0;
+			strcpy((char *)memBase + aReg[1] + 2, (p = name));
+		} else if (GET_FILESYS(f) >= 0) {
 			strncpy((char *)memBase + aReg[1] + 2,
 				(p = qdevs[GET_FILESYS(f)]
 					     .mountPoints[GET_DRIVE(f)]),
@@ -2215,9 +2519,11 @@ OSErr QDiskIO(struct mdvFile *f, short op)
 		WriteWord(aReg[1] + 0x16, nl);
 		strncpy((char *)memBase + aReg[1] + 0x18,
 			qdevs[GET_FILESYS(f)].qname, nl);
-		free = is_qlwa() ? QWA_FC(curr_flpfcb->qdh) :
+		free = is_mdv() ? MdvFree() :
+		       is_qlwa() ? QWA_FC(curr_flpfcb->qdh) :
 					 QDH_FREE(curr_flpfcb->qdh);
-		mxs = is_qlwa() ? QWA_CC(curr_flpfcb->qdh) :
+		mxs = is_mdv() ? MdvGood() :
+		      is_qlwa() ? QWA_CC(curr_flpfcb->qdh) :
 					QDH_TOTAL(curr_flpfcb->qdh);
 		*((char *)memBase + aReg[1] + 0x1c) = 1 + GET_DRIVE(f);
 		*((char *)memBase + aReg[1] + 0x1d) = 0;
@@ -2225,6 +2531,11 @@ OSErr QDiskIO(struct mdvFile *f, short op)
 		WriteLong(aReg[1] + 0x24, free * sect_per_cluster() / 2);
 		WriteLong(aReg[1] + 0x20, mxs * sect_per_cluster() / 2);
 		WriteLong(aReg[1] + 0x28, 64);
+		if (is_mdv()) { /* there can be an odd number of sectors */
+			WriteWord(aReg[1] + 0x1e, 512);
+			WriteLong(aReg[1] + 0x24, free);
+			WriteLong(aReg[1] + 0x20, mxs);
+		}
 	}
 #else
 		*reg = -15;
@@ -2259,6 +2570,8 @@ OSErr QDiskDelete(
 
 	if (curr_flpfcb->buffer == nil || !curr_flpfcb->isValid)
 		return ERR_UNINITIALIZED_DISK;
+	if (curr_flpfcb->readonly)
+		return QERR_RO;
 	SET_FNUMBER(f, fileNum = FileNumber((uw8 *)NAME_REF(f), 0, &dummy));
 	if (fileNum.file > 0) {
 		err = 0;
@@ -2266,6 +2579,15 @@ OSErr QDiskDelete(
 		if (FileAlreadyOpen(GET_DRIVE(f), GET_FILESYS(f), fileNum,
 				    &perm)) {
 			err = QERR_IU;
+		} else if (is_mdv()) {
+			/* like the ROM, the file itself is not touched */
+			z = (uw32 *)DirEntry(root_fn(), fileNum.entrynum);
+			if (z) {
+				memset(z, 0, 64);
+				PutSector((Ptr)z);
+				gError = KillFile(fileNum);
+				FlushSectors();
+			}
 		} else {
 			z = (uw32 *)GetFileHeader(fileNum);
 			if (z && GET_FTYP(z) == 255 && !DirIsEmpty(fileNum)) {
@@ -2322,12 +2644,15 @@ OSErr QDiskOpen(struct mdvFile *f, int drive, Cond canExist, Cond canCreate)
 				} else if (gError == QERR_DF) {
 					gError = 0;
 					res = -11; /* drive full */
-				}
+				} else if (gError == QERR_RO)
+					res = QERR_RO;
 			}
 		} else /* file exists */
 		{
 			if (!canExist)
 				res = -8; /* already exists */
+			else if (canCreate && curr_flpfcb->readonly)
+				res = QERR_RO; /* to be overwritten */
 			else {
 				if (FileAlreadyOpen(
 					    GET_DRIVE(f), GET_FILESYS(f),
