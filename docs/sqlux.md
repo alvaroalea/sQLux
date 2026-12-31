@@ -441,8 +441,25 @@ clean together with a "%x" in the unix pathname can be used to simulate RAMdisk.
 
 Both flags are synonyms. The qdos-fs option indicates that
 `UNIX_pathname` is the name of a file or device in the QDOS
-floppy disk or QXL.WIN formats; otherwise a Unix directory is
+floppy disk or QXL.WIN formats, or a microdrive cartridge image; otherwise a Unix directory is
 assumed.
+
+The format is found from the contents of the file, not from its name. The cartridge images can be:
+
+* QLAY (`.mdv`, 686 bytes per sector, 174930 bytes with 255 sectors), with the sectors in any order
+* MDI (534 bytes per sector, 136170 bytes), as used by the MDI driver of Martin Head
+* `Mdv*Dump` of Q-emulator, versions 1 and 2
+
+They are read and written at once, without the timing of the tape, and can have any device name, next to directories and other disks:
+
+```
+DEVICE = MDV1,mdv1/,qdos-like
+DEVICE = MDV2,games.mdv,native
+DEVICE = FLP1,quill.mdi,native
+DEVICE = WIN3,abacus.mdv,native
+```
+
+The file keeps its format and the order of its sectors, and a read only file is a write protected cartridge. As in a real cartridge there are no sub-directories. Wrong checksums are ignored when reading. `FORMAT` is not available, as with the other native disks. To have the microdrives emulated at bit level, with the original driver of the ROM, use the options `MDV1` and `MDV2` instead; do not use the same file in both ways at the same time.
 
 `qdos-like`
 
