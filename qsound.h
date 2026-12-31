@@ -21,7 +21,7 @@ extern "C" {
 #define QSOUND_MODE_STEREO_ACB 2
 
 // Core lifecycle
-void    qsound_init(int clock_hz, int sample_rate, int stereo_mode);
+void    qsound_init(int clock_hz, int sample_rate, int stereo_mode, int peak);
 void    qsound_reset(void);
 void    qsound_set_enabled(int enabled);
 int     qsound_is_enabled(void);
