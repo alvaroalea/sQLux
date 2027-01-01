@@ -130,10 +130,10 @@ static int qubideInit(void)
 {
 	if (qubide_init())
 		return -1;
-	if (qubide_has_images())
-		/* it gives them to the partitions of its disks */
-		takeDrives("WIN", "the QubIDE takes");
-	else
+	/* it gives them to the partitions of its disks, that can be connected
+	 * later from the menu */
+	takeDrives("WIN", "the QubIDE takes");
+	if (!qubide_has_images())
 		fprintf(stderr,
 			"SQLUX WARNING: the QubIDE has no disks (DEVICE = IDEn,file,qubide), its ROM may wait for them\n");
 	return 0;

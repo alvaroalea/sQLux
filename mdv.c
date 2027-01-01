@@ -281,6 +281,10 @@ static void mdv_update_gap_irq(void) {
     gap_irq_in = in;
 }
 
+bool mdv_led(int drive) {
+    return mdv_selected_drive() == &drives[drive];
+}
+
 int mdv_is_selected(void) {
     return (mdv_sel != 0);
 }

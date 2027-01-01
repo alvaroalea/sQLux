@@ -17,7 +17,17 @@ void qubide_set_image(int n, const char *path);
 int qubide_has_images(void);
 /* Fit the card and open the images; -1 = error, reported */
 int qubide_init(void);
-/* The reset line */
+/* Is the card there? */
+int qubide_fitted(void);
+/* Change the disk n while the QL is running, NULL to take it out. Returns what
+ * is wrong with the new one, and then the old one stays, or NULL. The ROM looks
+ * for the disks only when it starts: where there was none, the new one waits
+ * for the reset */
+const char *qubide_change(int n, const char *path);
+/* The last image that was in the disk n, or NULL */
+enum { QUBIDE_EMPTY, QUBIDE_DISK, QUBIDE_NOT_FITTED, QUBIDE_WAITS };
+const char *qubide_path(int n, int *state);
+/* The reset line. The disks that wait are connected */
 void qubide_reset(void);
 /* The registers, at the offset from the start of the card */
 uint8_t qubide_read_byte(uint32_t offset);

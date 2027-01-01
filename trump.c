@@ -397,6 +397,11 @@ static int src_index(void)
 	return d && (ctl & 4) && d->disk;
 }
 
+int trump_led(int unit)
+{
+	return seld_def() == &drv[unit - 1];
+}
+
 static int side_sel(void)
 {
 	return (ctl >> 3) & 1;

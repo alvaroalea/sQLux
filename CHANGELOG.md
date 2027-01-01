@@ -31,9 +31,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `ZX8301_CONTENTION` option: wait states for CPU accesses to the internal RAM while the ZX8301 fetches the screen or refreshes the DRAM, at `SPEED = 1`, following the MiSTer QL core timing by Marcel Kilgus and Daniele Terdina. The ZX8301 keeps 32 chunks of 12 cycles busy in a visible line and 8 in the others (DRAM refresh), measured on a real QL by timing a copy loop line by line through the frame. Reads of the peripheral registers wait for it too
 - `NTSC` option: 60 Hz frame interrupt and 262 lines per frame
 - `tools/timing_tests_bas`: SuperBASIC timing tests to compare a real QL with the emulator
-- ALT F11 opens a menu to change the media of the `DEVICE` drives (disk and cartridge images, folders), the microdrives of `MDV1` and `MDV2` and the drives of the Trump Card while the QL is running, and `DEVICE = FLP2` without a path defines an empty drive. Drives with any other name can be added in the menu too
+- CTRL F11 opens a menu to change the media of the `DEVICE` drives (disk and cartridge images, folders), the microdrives of `MDV1` and `MDV2`, the drives of the Trump Card and the disks of the QubIDE while the QL is running, and `DEVICE = FLP2` without a path defines an empty drive. Drives with any other name can be added in the menu too, and new blank disks of 720K can be made for the Trump Card
+- LEDs of the drives at the bottom right of the window, when it is wider than the picture of the QL
 - F6 to F10 are SHIFT F1 to SHIFT F5, as in the SPEM keyboards. The speed is toggled with F12 instead of F10
-- CTRL F12 resets the QL: the 68008 and the IPC start again and the ROM boots, with the files and channels of the emulator's devices closed and its drivers and BASIC extensions linked again
+- ALT F12 resets the QL: the 68008 and the IPC start again and the ROM boots, with the files and channels of the emulator's devices closed and its drivers and BASIC extensions linked again
 - `IPC_ROM` option: low level emulation of the IPC (Intel 8049) running its original firmware: keyboard matrix scanning, speaker output and the serial link with the ZX8302
 - MCP server for automated testing: send key presses and chords, read QL memory and screen memory, and capture the screen as a PNG through the stdio launcher on Linux and macOS
 

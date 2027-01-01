@@ -30,6 +30,8 @@ const char *trump_change(int unit, const char *path);
 /* The last image that was in the drive, or NULL */
 enum { TRUMP_EMPTY, TRUMP_DISK, TRUMP_NOT_FITTED, TRUMP_WAITS };
 const char *trump_path(int unit, int *state);
+/* The LED of the drive: it is on while the drive is selected */
+int trump_led(int unit);
 /* The reset line: latches, FDC and drive control */
 void trump_reset(void);
 /* The frame interrupt (50 Hz): the motor timeout of the WD1770 */

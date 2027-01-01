@@ -433,7 +433,7 @@ extern uint64_t ql_frame_end;     // iexl_general.c
 uint64_t ql_frame_origin = 0;
 extern void hw_trace_vsync_late(uint64_t late);   // general.c
 SDL_AtomicInt speed_toggle_request;
-/* CTRL F12 resets the QL: also asked from the host thread and served by QLRunStep
+/* ALT F12 resets the QL: also asked from the host thread and served by QLRunStep
  * between two instructions, when no ROM call of the emulator is running */
 SDL_AtomicInt reset_request;
 extern void emulatorReset(void);  // src/emulator_init.c

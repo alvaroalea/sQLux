@@ -52,7 +52,7 @@ SDL_AtomicInt doPoll;
 
 SDL_Semaphore *sem50Hz = NULL;
 extern SDL_AtomicInt speed_toggle_request;   // unixstuff.c (F12)
-extern void emulatorRequestReset(void);     // unixstuff.c (CTRL F12)
+extern void emulatorRequestReset(void);     // unixstuff.c (ALT F12)
 
 /* =============================================================== */
 /*   LINE BY LINE SCREEN CAPTURE IN EMULATED TIME                  */
@@ -927,6 +927,8 @@ static void QLSDLUpdatePixelBuffer()
 
 void QLSDLRenderScreen(void)
 {
+	SDL_FRect picture;
+
 	SDL_UpdateTexture(ql_texture, NULL, ql_screen->pixels,
 			  ql_screen->pitch);
 	SDL_RenderClear(ql_renderer);
@@ -935,9 +937,23 @@ void QLSDLRenderScreen(void)
 		SDL_RenderTexture(ql_renderer, ql_texture, NULL, &dest_rect);
 		QLShaderEnd(ql_renderer);
 	}
+
+	/* The rest is drawn in pixels of the window. The letterbox has to be off
+	 * also in SDL_RenderPresent(), which would paint its bars over it */
+	SDL_GetRenderLogicalPresentationRect(ql_renderer, &picture);
+	SDL_SetRenderLogicalPresentation(ql_renderer, 0, 0,
+					 SDL_LOGICAL_PRESENTATION_DISABLED);
+	/* SDL does not notice by itself that the drawing area is another one */
+	SDL_SetRenderViewport(ql_renderer, NULL);
+	mediaLedsDraw(ql_renderer, &picture);
 	mediaMenuDraw(ql_renderer);
+	SDL_SetRenderDrawColor(ql_renderer, 0, 0, 0, 255);
 
 	SDL_RenderPresent(ql_renderer);
+	SDL_SetRenderLogicalPresentation(ql_renderer, (int)dest_rect.w,
+					 (int)dest_rect.h,
+					 SDL_LOGICAL_PRESENTATION_LETTERBOX);
+	SDL_SetRenderViewport(ql_renderer, NULL);
 }
 
 void SDLQLFullScreen(void)
@@ -1667,10 +1683,10 @@ static bool QLSDProcessKey(SDL_Keycode sym, SDL_Scancode scancode, int pressed)
 		sdl_altstate = pressed;
 		SDLQLModsChanged();
 		return true;
-	case SDLK_F11:          /* full screen; ALT: change the media */
+	case SDLK_F11:          /* full screen; CTRL: change the media */
 		if (!pressed)
 			return true;
-		if ((QLSDLKeyModifiers() & 1) || sdl_grfstate) {
+		if (QLSDLKeyModifiers() & 2) {
 			mediaMenuToggle();
 			QLSDLUpdateScreen();
 		} else {
@@ -1678,11 +1694,11 @@ static bool QLSDProcessKey(SDL_Keycode sym, SDL_Scancode scancode, int pressed)
 		}
 		return true;
 	case SDLK_F12: {        /* toggle configured speed / unlimited speed;
-				 * CTRL: reset the QL (once per press) */
+				 * ALT: reset the QL (once per press) */
 		static int f12_down = 0;
 
 		if (pressed && !f12_down) {
-			if (QLSDLKeyModifiers() & 2)
+			if ((QLSDLKeyModifiers() & 1) || sdl_grfstate)
 				emulatorRequestReset();
 			else
 				SDL_SetAtomicInt(&speed_toggle_request, 1);

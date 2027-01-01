@@ -45,7 +45,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 
+#include "emudisk.h"
+#include "media.h"
 #include "qubide.h"
 
 #define SECTOR 512
@@ -87,7 +90,10 @@ struct pair {
 
 
 static struct pair pairs[QUBIDE_PAIRS];
-static char *images[QUBIDE_DISKS];
+static char *images[QUBIDE_DISKS]; /* the last one of each disk */
+static struct disk waits[QUBIDE_DISKS]; /* for the reset, if img is not NULL */
+static int found[QUBIDE_DISKS]; /* there was a disk at the last reset */
+static int fitted;
 
 static struct disk *cur(struct pair *p)
 {
@@ -132,7 +138,13 @@ void qubide_reset(void)
 	for (n = 0; n < QUBIDE_PAIRS; n++) {
 		for (i = 0; i < 2; i++) {
 			struct disk *d = &pairs[n].disks[i];
+			struct disk *w = &waits[n * 2 + i];
 
+			if (w->img) {
+				*d = *w;
+				w->img = NULL;
+			}
+			found[n * 2 + i] = d->img != NULL;
 			d->heads = d->id_heads;
 			d->spt = d->id_spt;
 		}
@@ -160,18 +172,22 @@ static void swap_bytes(uint8_t *b, int n)
 	}
 }
 
-static int open_disk(struct disk *d, const char *path)
+/* Returns what is wrong with the image, or NULL */
+static const char *open_disk(struct disk *d, const char *path)
 {
 	uint8_t h[64];
+	struct stat st;
 
-	d->ro = 0;
+	if (stat(path, &st) == 0 && S_ISDIR(st.st_mode))
+		return "it is not a file";
+	memset(d, 0, sizeof(*d));
 	d->img = fopen(path, "r+b");
 	if (!d->img) {
 		d->img = fopen(path, "rb");
 		d->ro = 1;
 	}
 	if (!d->img)
-		return -1;
+		return "the file can not be opened";
 	setvbuf(d->img, NULL, _IONBF, 0);
 	d->id_heads = HEADS;
 	d->id_spt = SPT;
@@ -187,11 +203,76 @@ static int open_disk(struct disk *d, const char *path)
 			d->id_heads = h[0x2A];
 		}
 	}
-	if (fseeko(d->img, 0, SEEK_END))
-		return -1;
-	d->sectors = (long long)ftello(d->img) / SECTOR;
+	d->heads = d->id_heads;
+	d->spt = d->id_spt;
+	d->status = ST_READY;
+	d->error = ER_OK;
+	if (!fseeko(d->img, 0, SEEK_END))
+		d->sectors = (long long)ftello(d->img) / SECTOR;
 	/* one cylinder at least */
-	return d->sectors < d->id_heads * d->id_spt ? -1 : 0;
+	if (d->sectors < d->id_heads * d->id_spt) {
+		fclose(d->img);
+		d->img = NULL;
+		return "it is too small for a hard disk";
+	}
+	return NULL;
+}
+
+int qubide_fitted(void)
+{
+	return fitted;
+}
+
+const char *qubide_path(int n, int *state)
+{
+	int i = n - 1;
+
+	if (!found[i])
+		*state = waits[i].img ? QUBIDE_WAITS : QUBIDE_NOT_FITTED;
+	else
+		*state = pairs[i / 2].disks[i & 1].img ? QUBIDE_DISK :
+							 QUBIDE_EMPTY;
+	return images[i];
+}
+
+const char *qubide_change(int n, const char *path)
+{
+	struct pair *p = &pairs[(n - 1) / 2];
+	struct disk *d = &p->disks[(n - 1) & 1], new = { 0 };
+
+	if (path) {
+		const char *bad = open_disk(&new, path);
+		uint8_t h[3];
+		char *name;
+
+		if (bad)
+			return bad;
+		if (!fseeko(new.img, 0, SEEK_SET) &&
+		    fread(h, 1, 3, new.img) == 3 && !memcmp(h, "QL5", 3)) {
+			fclose(new.img);
+			return "it is a floppy disk image";
+		}
+		name = strdup(path);
+		if (!name) {
+			fclose(new.img);
+			return "not enough memory";
+		}
+		free(images[n - 1]);
+		images[n - 1] = name;
+	}
+	if (!found[n - 1]) {
+		d = &waits[n - 1];
+	} else if (cur(p) == d && (p->pos < SECTOR || p->left)) {
+		/* the sector under way is lost, it must not go to the new disk */
+		p->pos = SECTOR;
+		p->left = 0;
+		new.status = ST_READY | ST_ERR;
+		new.error = ER_ABRT;
+	}
+	if (d->img)
+		fclose(d->img); /* it has no buffer */
+	*d = new;
+	return NULL;
 }
 
 int qubide_has_images(void)
@@ -206,15 +287,16 @@ int qubide_has_images(void)
 
 int qubide_init(void)
 {
+	const char *bad;
 	int i;
 
 	for (i = 0; i < QUBIDE_DISKS; i++) {
 		if (!images[i])
 			continue;
-		if (open_disk(&pairs[i / 2].disks[i & 1], images[i])) {
-			fprintf(stderr,
-				"Error: the image %s of IDE%d can not be opened, or it is too small\n",
-				images[i], i + 1);
+		bad = open_disk(&pairs[i / 2].disks[i & 1], images[i]);
+		if (bad) {
+			fprintf(stderr, "Error: IDE%d, %s: %s\n", i + 1,
+				images[i], bad);
 			return -1;
 		}
 		if ((i & 1) && !images[i - 1])
@@ -224,6 +306,7 @@ int qubide_init(void)
 	}
 	if (qubide_has_images() && !images[0])
 		fprintf(stderr, "SQLUX WARNING: the QubIDE needs IDE1\n");
+	fitted = 1;
 	qubide_reset();
 	return 0;
 }
@@ -269,6 +352,7 @@ static void end_sector(struct pair *p)
 	struct disk *d = cur(p);
 	uint8_t *r = p->r;
 
+	mediaUsed(FS_QUBIDE, (int)(p - pairs) * 2 + (int)(d - p->disks));
 	d->status = ST_READY;
 	if (--p->left <= 0)
 		return;
@@ -349,6 +433,7 @@ static void command(struct pair *p, uint8_t c)
 	if (!d->img)
 		return;
 
+	mediaUsed(FS_QUBIDE, (int)(p - pairs) * 2 + (int)(d - p->disks));
 	d->status = ST_READY;
 	d->error = 0;
 	p->pos = SECTOR;

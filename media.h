@@ -13,7 +13,24 @@
 
 void mediaInit(SDL_Window *window);
 
-/* host thread: the menu */
+/* The units of the menu, as the index in qdevs[] or one of these (MAXDEV is
+ * in emudisk.h) */
+#define FS_TAPE MAXDEV /* options MDV1 and MDV2 */
+#define FS_TRUMP (MAXDEV + 1)
+#define FS_QUBIDE (MAXDEV + 2)
+#define FS_KINDS (MAXDEV + 3)
+
+/* A disk works: its LED is on for a while. For the units where no signal of
+ * the hardware gives it. Any thread */
+void mediaUsed(int fs, int drive);
+
+/* host thread. Both draw in pixels of the window, without a logical
+ * presentation */
+/* The LEDs of the drives, if there is room at the right of PICTURE, which is
+ * the screen of the QL */
+void mediaLedsDraw(SDL_Renderer *renderer, const SDL_FRect *picture);
+
+/* the menu */
 bool mediaMenuIsOpen(void);
 void mediaMenuToggle(void);
 void mediaMenuKey(SDL_Keycode sym);

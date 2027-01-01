@@ -711,6 +711,7 @@ void MdvIO(void)
       return;
     }
 #endif
+	mediaUsed(GET_FILESYS(f), GET_DRIVE(f));
 	op = *reg;
 	*reg = 0;
 
@@ -964,6 +965,8 @@ void MdvOpen(void)
 			goto noBlock;
 		}
 		key = ReadByte(*aReg + 0x1c);
+		if (qdevs[filesys].Present[drive - 1])
+			mediaUsed(filesys, drive - 1);
 
 		reg[0] = mdv_doopen(f, filesys, drive, key, aReg[1]);
 		/*
@@ -1193,8 +1196,10 @@ void MdvClose(void)
 		if (GET_ISDISK(f) == 1) {
 			/* CLOSE never fails, but there is nothing to write
 			 * if the disk is not there */
-			if (!MdvIsGone(f))
+			if (!MdvIsGone(f)) {
+				mediaUsed(GET_FILESYS(f), GET_DRIVE(f));
 				QDiskClose(f);
+			}
 		} else
 			FSClose(GET_HFILE(f));
 	}

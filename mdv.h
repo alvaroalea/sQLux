@@ -26,6 +26,8 @@ int     mdv_load(int drive, const char *path);
 const char *mdv_change(int drive, const char *path);
 // The last one that was in the drive (or NULL)
 const char *mdv_path(int drive, bool *present);
+// The LED of the drive: its motor is on
+bool    mdv_led(int drive);
 void    mdv_set_reverse(int drive, bool reverse);
 int     mdv_is_selected(void);
 
