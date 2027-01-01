@@ -10,8 +10,6 @@ extern uint32_t IPC_CMD_ADDR;         /* JS IPC patch*/
 extern uint32_t IPCR_CMD_ADDR;
 extern uint32_t IPCW_CMD_ADDR;
 extern uint32_t FSTART_CMD_ADDR;      /* JS Fast start patch */
-extern uint32_t KEYTRANS_CMD_ADDR;    /* JS Keytranslation patch */
-extern uint16_t KEYTRANS_OCODE;
 extern uint32_t ROMINIT_CMD_ADDR;     /* patch to link in drivers */
 extern uint16_t ROMINIT_OCODE;
 extern uint16_t DEVPEFIO_OCODE;
@@ -46,12 +44,7 @@ extern uint16_t DEVPEFO_OCODE;
 #define IPC_CMD_CODE        0xadc0
 #define IPCR_CMD_CODE       0xadc1
 #define IPCW_CMD_CODE       0xadc2
-#define MDVR_CMD_CODE       0xadc3   /* patch vectored utilities */
-#define MDVW_CMD_CODE       0xadc4
-#define MDVV_CMD_CODE       0xadc5
-#define MDVH_CMD_CODE       0xadc6
 #define FSTART_CMD_CODE     0xadc7
-#define KEYTRANS_CMD_CODE   0xadc8
 
 #define ROMINIT_CMD_CODE    0xaaa0
 #define MDVIO_CMD_CODE      0xaaa1

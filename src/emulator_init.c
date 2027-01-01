@@ -20,6 +20,7 @@
 #include "QL_config.h"
 #include "QL_cconv.h"
 #include "QL_hardware.h"
+#include "QL_sound.h"
 #include "QL_screen.h"
 #include "sds.h"
 #include "unixstuff.h"
@@ -834,15 +835,15 @@ void emulatorInit()
 	else if (V1)
 		printf("Emulation Speed: FULL\n");
 
-	if (V1 && (emulatorOptionInt("sound") > 0))
-		printf("sound enabled, volume %i.\n",
-		       emulatorOptionInt("sound"));
+	int speaker, psg;
+	soundVolumes(emulatorOptionString("sound"), &speaker, &psg);
+	if (V1 && (speaker || psg))
+		printf("sound enabled, volume %i, PSG %i.\n", speaker, psg);
 
 	if (!isMinerva) {
 		qlux_table[IPC_CMD_CODE] = UseIPC; /* install pseudoops */
 		qlux_table[IPCR_CMD_CODE] = ReadIPC;
 		qlux_table[IPCW_CMD_CODE] = WriteIPC;
-		qlux_table[KEYTRANS_CMD_CODE] = QL_KeyTrans;
 
 		qlux_table[FSTART_CMD_CODE] = FastStartup;
 	}

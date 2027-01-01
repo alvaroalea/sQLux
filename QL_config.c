@@ -73,13 +73,6 @@ rty:
 	return 0;
 }
 
-static void PatchKeyTrans(void)
-{
-	KEYTRANS_CMD_ADDR = RL((Ptr)memBase + 0xbff2);
-	KEYTRANS_OCODE = RW((uw16 *)((Ptr)memBase + KEYTRANS_CMD_ADDR));
-	WW(((uw16 *)((Ptr)memBase + KEYTRANS_CMD_ADDR)), KEYTRANS_CMD_CODE);
-}
-
 static Cond PatchFind(void)
 {
 	Cond ok;
@@ -98,26 +91,21 @@ static Cond PatchFind(void)
 static Cond InstallQemlRom(void)
 {
 	if (!qemlPatch) {
-		if (isMinerva) {
-			ROMINIT_CMD_ADDR = 0x0;
-			qemlPatch = LookFor2(&ROMINIT_CMD_ADDR, 0x0c934afbl, 1,
-					     48 * 1024);
-			if (testMinervaVersion("1.89")) {
-				uintptr_t mpatch_addr = 0x4e6;
-				uint16_t tmp = RW((Ptr)memBase + mpatch_addr);
-				printf("Minerva 1.89, checking for >1MB patch\n");
-				if (tmp == 0xd640) {
-					WW((Ptr)memBase + mpatch_addr, 0xd680);
-					printf("....applied patch\n");
-				}
-			}
-		}
+		/* Where the ROM looks at an expansion ROM for its header:
+		 * cmpi.l #$4AFB0001,(a3). It is the same in all the ROMs, but
+		 * each one has it at a different address */
+		ROMINIT_CMD_ADDR = 0x0;
+		qemlPatch = LookFor2(&ROMINIT_CMD_ADDR, 0x0c934afbl, 1,
+				     48 * 1024 / 2);
 
-		else /* not Minerva */
-		{
-			ROMINIT_CMD_ADDR = 0x4a00;
-			qemlPatch =
-				LookFor(&ROMINIT_CMD_ADDR, 0x0c934afbl, 1000);
+		if (isMinerva && testMinervaVersion("1.89")) {
+			uintptr_t mpatch_addr = 0x4e6;
+			uint16_t tmp = RW((Ptr)memBase + mpatch_addr);
+			printf("Minerva 1.89, checking for >1MB patch\n");
+			if (tmp == 0xd640) {
+				WW((Ptr)memBase + mpatch_addr, 0xd680);
+				printf("....applied patch\n");
+			}
 		}
 		if (!qemlPatch)
 			printf("Warning: could not patch ROM scan sequence\n");
@@ -261,24 +249,6 @@ int LoadMainRom(void) /* load and modify QL ROM */
 			}
 		}
 
-		// Only patch low-level sector drivers if no .mdv image is configured
-		// (mdv1 or mdv2).
-		// If an .mdv cartridge is present, preserve the original ROM 68008 code that reads $18020/$18022.
-		if (!mdv_images_configured()) {
-			WW((((Ptr)memBase + 0x4000 +
-			     RW((uw16 *)((Ptr)memBase + 0x124)))),
-			   MDVR_CMD_CODE); /* read mdv sector */
-			WW((((Ptr)memBase + 0x4000 +
-			     RW((uw16 *)((Ptr)memBase + 0x126)))),
-			   MDVW_CMD_CODE); /* write mdv sector */
-			WW(((uw16 *)((Ptr)memBase + 0x4000 +
-				     RW((uw16 *)((Ptr)memBase + 0x128)))),
-			   MDVV_CMD_CODE); /* verify mdv sector */
-			WW(((uw16 *)((Ptr)memBase + 0x4000 +
-				     RW((uw16 *)((Ptr)memBase + 0x12a)))),
-			   MDVH_CMD_CODE); /* read mdv sector header */
-		}
-
 		if (!isMinerva && emulatorOptionInt("fast_startup"))
 			WW(((uw16 *)((Ptr)memBase + RL(&memBase[1]))),
 			   FSTART_CMD_CODE); /* fast startup patch */
@@ -302,10 +272,6 @@ int LoadMainRom(void) /* load and modify QL ROM */
 					WW(((uw16 *)((Ptr)memBase + a)),
 					   0x9802);
 			}
-
-			/* Only the high level IPC translates the keys itself */
-			if (!ipc_lle_active())
-				PatchKeyTrans();
 		}
 
 		p = InstallQemlRom();
