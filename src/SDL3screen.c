@@ -23,6 +23,7 @@
 #include "QL_screen.h"
 #include "unixstuff.h"
 #include "QL_sound.h"
+#include "media.h"
 
 #ifdef SQLUX_MCP_BRIDGE
 #include "mcp_bridge.h"
@@ -50,8 +51,8 @@ extern volatile bool is_display_blank; // Boolean to handle bit 1 of port $18063
 SDL_AtomicInt doPoll;
 
 SDL_Semaphore *sem50Hz = NULL;
-extern SDL_AtomicInt speed_toggle_request;   // unixstuff.c (F10)
-extern void emulatorRequestReset(void);     // unixstuff.c (F12)
+extern SDL_AtomicInt speed_toggle_request;   // unixstuff.c (F12)
+extern void emulatorRequestReset(void);     // unixstuff.c (CTRL F12)
 
 /* =============================================================== */
 /*   LINE BY LINE SCREEN CAPTURE IN EMULATED TIME                  */
@@ -744,6 +745,7 @@ int QLSDLScreen(void)
 	QLSDLCreatePalette(ql_screen->format);
 	QLSDLCreateIcon(ql_window);
 	QLSDLInitJoystick();
+	mediaInit(ql_window);
 
 	SDL_SetAtomicInt(&doPoll, 0);
 	sem50Hz = SDL_CreateSemaphore(0);
@@ -933,6 +935,7 @@ void QLSDLRenderScreen(void)
 		SDL_RenderTexture(ql_renderer, ql_texture, NULL, &dest_rect);
 		QLShaderEnd(ql_renderer);
 	}
+	mediaMenuDraw(ql_renderer);
 
 	SDL_RenderPresent(ql_renderer);
 }
@@ -1495,6 +1498,40 @@ static struct SDLQLMap sdlqlmap_default[] = { { SDLK_LEFT, QL_LEFT },
 					      { SDLK_KP_PERIOD, QL_PERIOD },
 					      { 0x0, 0x0 } };
 
+/* While the menu of the media is open the keys are for it, and the QL does not
+ * see them; nor their release, that can come with the menu already closed. The
+ * keys that were down before it was opened are released as usual. */
+static bool QLSDMenuKey(SDL_Keycode sym, SDL_Scancode scancode, int pressed)
+{
+	static bool taken[SDL_SCANCODE_COUNT];
+
+	if (scancode < 0 || scancode >= SDL_SCANCODE_COUNT)
+		return false;
+	if (!pressed) {
+		bool was = taken[scancode];
+
+		taken[scancode] = false;
+		return was;
+	}
+	if (!mediaMenuIsOpen())
+		return taken[scancode]; /* the autorepeat of the last one */
+	switch (sym) {
+	case SDLK_LSHIFT:
+	case SDLK_RSHIFT:
+	case SDLK_LCTRL:
+	case SDLK_RCTRL:
+	case SDLK_LALT:
+	case SDLK_RALT:
+	case SDLK_F11:
+	case SDLK_F12:
+		return false;
+	}
+	taken[scancode] = true;
+	mediaMenuKey(sym);
+	QLSDLUpdateScreen();
+	return true;
+}
+
 static bool QLSDProcessKey(SDL_Keycode sym, SDL_Scancode scancode, int pressed)
 {
 	int i = 0;
@@ -1502,6 +1539,9 @@ static bool QLSDProcessKey(SDL_Keycode sym, SDL_Scancode scancode, int pressed)
 	//	sym, scancode, pressed,
 	// 	sdl_shiftstate, sdl_altstate, sdl_controlstate,
 	//	sdl_grfstate); fflush(stdout);
+
+	if (QLSDMenuKey(sym, scancode, pressed))
+		return true;
 
 	/* Handle key pad entries that require shift - with the US keyboard */
 	if ((sym == SDLK_KP_MULTIPLY) && !sdlqlmap) {
@@ -1627,19 +1667,26 @@ static bool QLSDProcessKey(SDL_Keycode sym, SDL_Scancode scancode, int pressed)
 		sdl_altstate = pressed;
 		SDLQLModsChanged();
 		return true;
-	case SDLK_F11:
-		if (pressed)
+	case SDLK_F11:          /* full screen; ALT: change the media */
+		if (!pressed)
+			return true;
+		if ((QLSDLKeyModifiers() & 1) || sdl_grfstate) {
+			mediaMenuToggle();
+			QLSDLUpdateScreen();
+		} else {
 			SDLQLFullScreen();
+		}
 		return true;
-	case SDLK_F10:          /* toggle configured speed / unlimited speed */
-		if (pressed)
-			SDL_SetAtomicInt(&speed_toggle_request, 1);
-		return true;
-	case SDLK_F12: {        /* reset the QL (once per press) */
+	case SDLK_F12: {        /* toggle configured speed / unlimited speed;
+				 * CTRL: reset the QL (once per press) */
 		static int f12_down = 0;
 
-		if (pressed && !f12_down)
-			emulatorRequestReset();
+		if (pressed && !f12_down) {
+			if (QLSDLKeyModifiers() & 2)
+				emulatorRequestReset();
+			else
+				SDL_SetAtomicInt(&speed_toggle_request, 1);
+		}
 		f12_down = pressed;
 		return true;
 	}
@@ -1649,6 +1696,12 @@ static bool QLSDProcessKey(SDL_Keycode sym, SDL_Scancode scancode, int pressed)
 	int alt = modifiers & 1;
 	int control = (modifiers >> 1) & 1;
 	int shift = (modifiers >> 2) & 1;
+
+	/* F6 to F10 are SHIFT F1 to SHIFT F5, as in the SPEM keyboards */
+	if (sym >= SDLK_F6 && sym <= SDLK_F10) {
+		sym = SDLK_F1 + (sym - SDLK_F6);
+		shift = 1;
+	}
 
 #ifndef __WIN32__
 	// Convert X11 dead keys

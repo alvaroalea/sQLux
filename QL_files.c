@@ -27,6 +27,8 @@
 #include "QDOS.h"
 #include "QSerial.h"
 
+#include "media.h"
+
 #define MDV_ID 0x28b07ae4
 
 extern void rts(void);
@@ -159,6 +161,72 @@ static void InitDirDevDriver(Str255 name, w32 addr, w32 *fsid)
 	BlockMoveData(savedRegs, aReg, 4 * sizeof(w32));
 }
 
+/*
+ * Drivers with a new name, added while the QL is running: see MdvAddUnit().
+ * They can not be linked at any moment, as the QL may be in the middle of its
+ * ROM. It is done when a program calls the OS to open, format or delete
+ * (TRAP #2): then the memory can be asked to QDOS, and the trap that follows
+ * already finds the driver.
+ */
+int new_drivers = 0; /* tested by trap2() */
+
+/* The driver that QDOS uses for NAME, or 0: the first one in its list, as the
+ * last linked. The QL may have its own, from a ROM or loaded with LRESPR */
+static w32 QLDriver(const char *name)
+{
+	w32 a = ReadLong(ql_sysvars + 0x48);
+	int n = strlen(name), i, k;
+
+	for (k = 0; k < 256 && a > 0 && a < RTOP - 64 && !(a & 1); k++) {
+		if (ReadWord(a + 0x24) == n) {
+			for (i = 0; i < n; i++)
+				if ((ReadByte(a + 0x26 + i) & 0xDF) != name[i])
+					break;
+			if (i == n)
+				return a;
+		}
+		a = ReadLong(a);
+	}
+	return 0;
+}
+static int drivers_linked = 0; /* InitFileDrivers() has been called */
+
+void LinkNewDrivers(void)
+{
+	w32 regs[16];
+	rw16 sr = GetSR();
+	int i, j;
+
+	new_drivers = 0;
+	memcpy(regs, reg, sizeof(regs));
+	for (i = 0; i < MAXDEV; i++) {
+		if (!qdevs[i].qname || qdevs[i].ref)
+			continue;
+		for (j = 0; j < 8; j++)
+			if (qdevs[i].defined[j])
+				break;
+		if (j == 8)
+			continue;
+		if (QLDriver(qdevs[i].qname)) {
+			/* linked after the unit was added: do not hide it */
+			fprintf(stderr,
+				"SQLUX WARNING: the QL has its own driver for %s, the one of the emulator is not used\n",
+				qdevs[i].qname);
+			continue;
+		}
+		InitDirDevDriver(qdevs[i].qname, QL_EXTERNAL_IO_BASE,
+				 (w32 *)&qdevs[i].ref);
+		if (!qdevs[i].ref) /* no memory: try again the next time */
+			new_drivers = 1;
+	}
+	memcpy(reg, regs, sizeof(regs));
+	xflag = (sr & 16) != 0;
+	negative = (sr & 8) != 0;
+	zero = (sr & 4) != 0;
+	overflow = (sr & 2) != 0;
+	carry = (sr & 1) != 0;
+}
+
 void *Cleandir(char *nam)
 {
 	DIR *d;
@@ -232,13 +300,16 @@ void InitFileDrivers()
 			/*printf("Initialising %s\n", qdevs[i].qname);*/
 
 			for (j = 0; j < 8; j++)
-				if (qdevs[i].Present[j])
+				if (qdevs[i].defined[j])
 					break;
 			if (j < 8)
 				InitDirDevDriver(qdevs[i].qname, QL_EXTERNAL_IO_BASE,
 						 (w32 *)&qdevs[i].ref);
 		}
 	}
+
+	drivers_linked = 1;
+	new_drivers = 0;
 
 	InstallSerial();
 	InitRAMDev("RAM");
@@ -267,6 +338,280 @@ static struct mdvFile *MacFile(Cond check)
 	if (GET_ID(f) == MDV_ID)
 		return f;
 	return nil;
+}
+
+/*
+ * Change of medium. Every medium put in a drive has a number, and every channel
+ * keeps the one of the medium where its file was opened. The channels of a
+ * medium that was taken out fail until it is back: a medium that looks the same
+ * to the QL (see QDiskIdentify()) gets the same number again, so if it is
+ * another one they go on with it, and the files may be damaged, as in a real
+ * QL.
+ *
+ * The host files of the directories stay open until the QL closes them.
+ */
+static int MdvIsGone(struct mdvFile *f)
+{
+	return GET_MEDIUM(f) != qdevs[GET_FILESYS(f)].medium[GET_DRIVE(f)];
+}
+
+/* the channel blocks are in the memory of the QL: the list may be broken */
+static struct mdvFile *MdvListed(struct mdvFile *f, int fs, int drive)
+{
+	uintptr_t off = (uintptr_t)f - (uintptr_t)memBase;
+
+	if (f == nil || (off & 1) || off < 131072 ||
+	    off > (uintptr_t)RTOP - mdvFile_len || GET_ID(f) != MDV_ID ||
+	    GET_FILESYS(f) != fs || GET_DRIVE(f) != drive)
+		return nil;
+	return f;
+}
+
+/* the next file open in the medium that is in the drive, after F or the first
+ * one if it is NULL */
+struct mdvFile *MdvNextOpen(int fs, int drive, struct mdvFile *f)
+{
+	f = MdvListed(f ? GET_NEXT(f) : qdevs[fs].FileList[drive], fs, drive);
+	while (f && (!GET_OPEN(f) || MdvIsGone(f)))
+		f = MdvListed(GET_NEXT(f), fs, drive);
+	return f;
+}
+
+/* are there files open in a medium that is not in the drive now? */
+static int MdvFilesGone(int fs, int drive)
+{
+	struct mdvFile *f = MdvListed(qdevs[fs].FileList[drive], fs, drive);
+
+	while (f && !(GET_OPEN(f) && MdvIsGone(f)))
+		f = MdvListed(GET_NEXT(f), fs, drive);
+	return f != nil;
+}
+
+/* the media that have been in the drives, with their numbers */
+static struct medium {
+	struct medium *next;
+	int fs, drive, number;
+	unsigned char id[MEDIUM_ID_LEN];
+} *media;
+static int last_medium;
+
+static void RememberMedium(int fs, int drive, const unsigned char *id)
+{
+	struct medium *m;
+
+	for (m = media; m; m = m->next)
+		if (m->fs == fs && m->drive == drive &&
+		    m->number == qdevs[fs].medium[drive])
+			break;
+	if (!m) {
+		m = calloc(1, sizeof(*m));
+		if (!m)
+			return;
+		m->fs = fs;
+		m->drive = drive;
+		m->number = qdevs[fs].medium[drive];
+		m->next = media;
+		media = m;
+	}
+	memcpy(m->id, id, MEDIUM_ID_LEN);
+}
+
+static int MediumNumber(int fs, int drive, const unsigned char *id)
+{
+	struct medium *m;
+
+	for (m = media; m; m = m->next)
+		if (m->fs == fs && m->drive == drive &&
+		    !memcmp(m->id, id, MEDIUM_ID_LEN))
+			return m->number;
+	return ++last_medium;
+}
+
+/* a directory has no name or random number: a hash of its path is used */
+static void IdentifyFolder(const char *path, unsigned char *id)
+{
+	uw32 h = 2166136261u;
+	size_t n = strlen(path);
+
+	while (n > 1 && (path[n - 1] == '/' || path[n - 1] == '\\'))
+		n--;
+	while (n--)
+		h = (h ^ (unsigned char)*path++) * 16777619u;
+	memset(id, 0, MEDIUM_ID_LEN);
+	memcpy(id, "DIR", 4);
+	memcpy(id + 4, &h, sizeof(h));
+}
+
+int mediaSameFile(const char *a, const char *b)
+{
+	struct stat sa, sb;
+
+	if (!strcmp(a, b))
+		return 1;
+	/* there are no inode numbers in Windows */
+	return stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_ino &&
+	       sa.st_ino == sb.st_ino && sa.st_dev == sb.st_dev;
+}
+
+const char *MdvChangeMedium(int fs, int drive, const char *path)
+{
+	EMUDEV_t *dev = &qdevs[fs];
+	unsigned char id[MEDIUM_ID_LEN], old[MEDIUM_ID_LEN];
+	const char *bad;
+	char *full = NULL;
+	struct stat st;
+	int folder = 0;
+
+	/* first the new one: if it is not good nothing is changed */
+	if (path) {
+		if (stat(path, &st) < 0)
+			return "the file is not there";
+		folder = S_ISDIR(st.st_mode);
+		if (dev->Present[drive] &&
+		    mediaSameFile(dev->mountPoints[drive], path))
+			return NULL;
+		if (folder) {
+			DIR *d = opendir(path);
+
+			if (!d)
+				return "the folder can not be read";
+			closedir(d);
+			IdentifyFolder(path, id);
+		} else {
+			bad = QDiskIdentify(path, id);
+			if (bad)
+				return bad;
+		}
+		full = malloc(strlen(path) + 2);
+		if (!full)
+			return "not enough memory";
+		strcpy(full, path);
+		if (folder && full[strlen(full) - 1] != '/')
+			strcat(full, "/");
+	}
+
+	if (dev->Present[drive]) {
+		if (dev->Where[drive] == 1) {
+			QDiskRemove(fs, drive);
+			bad = QDiskIdentify(dev->mountPoints[drive], old);
+		} else {
+			IdentifyFolder(dev->mountPoints[drive], old);
+			bad = NULL;
+		}
+		if (!bad)
+			RememberMedium(fs, drive, old);
+	}
+
+	if (path) {
+		free((char *)dev->mountPoints[drive]);
+		dev->mountPoints[drive] = full;
+		if (!folder)
+			dev->Where[drive] = 1;
+		else if (dev->Where[drive] == 1)
+			dev->Where[drive] = 2;
+		dev->medium[drive] = MediumNumber(fs, drive, id);
+		dev->Present[drive] = 1;
+	} else {
+		dev->Present[drive] = 0;
+		dev->medium[drive] = -1;
+	}
+	return NULL;
+}
+
+/* a new RAM disk has a new directory, that is deleted at the end */
+static const char *NewRAMDisk(int drive, const char **path)
+{
+	const char *tmp = getenv("TMPDIR");
+	char *p;
+	int res;
+
+	if (!tmp || !*tmp)
+		tmp = getenv("TEMP"); /* Windows */
+	if (!tmp || !*tmp)
+		tmp = "/tmp";
+	p = malloc(strlen(tmp) + 48);
+	if (!p)
+		return "not enough memory";
+	sprintf(p, "%s/.sqlux-ram%d-%x/", tmp, drive + 1, (int)getpid());
+#ifdef __WIN32__
+	res = mkdir(p);
+#else
+	res = mkdir(p, 0700);
+#endif
+	if (res < 0) { /* never use, and later delete, one that was there */
+		free(p);
+		return "the folder of the RAM disk can not be made";
+	}
+	*path = p;
+	return NULL;
+}
+
+const char *MdvAddUnit(const char *name, int drive, int *fs)
+{
+	/* they are devices with other drivers */
+	static const char *const others[] = { "CON", "SCR", "SER", "PIPE",
+					      "NET", "PAR", "PRT", "NUL" };
+	const char *bad;
+	int i, slot = -1;
+
+	for (i = 0; i < (int)(sizeof(others) / sizeof(others[0])); i++)
+		if (!strcmp(name, others[i]))
+			return "that name is of another device of the QL";
+	for (i = 0; i < MAXDEV; i++) {
+		if (qdevs[i].qname && !strcasecmp(qdevs[i].qname, name)) {
+			slot = i;
+			break;
+		}
+		if (!qdevs[i].qname && slot < 0)
+			slot = i;
+	}
+	if (slot < 0)
+		return "there are already 16 different names";
+	if (qdevs[slot].defined[drive])
+		return "that drive already exists";
+	if (drivers_linked) {
+		w32 a = QLDriver(name);
+
+		if (a && (!qdevs[slot].qname || a != qdevs[slot].ref))
+			return "the QL has its own driver for that name";
+	}
+
+	if (!strcmp(name, "RAM")) {
+		const char *path;
+
+		bad = NewRAMDisk(drive, &path);
+		if (bad)
+			return bad;
+		free((char *)qdevs[slot].mountPoints[drive]);
+		qdevs[slot].mountPoints[drive] = path;
+		qdevs[slot].Where[drive] = 2;
+		qdevs[slot].clean[drive] = 1;
+		qdevs[slot].Present[drive] = 1;
+		qdevs[slot].medium[drive] = ++last_medium;
+	} else {
+		qdevs[slot].Present[drive] = 0;
+		qdevs[slot].medium[drive] = -1;
+	}
+	if (!qdevs[slot].qname)
+		qdevs[slot].qname = strdup(name);
+	qdevs[slot].defined[drive] = 1;
+	*fs = slot;
+
+	/* before the ROM has started InitFileDrivers() does it */
+	if (!qdevs[slot].ref && drivers_linked)
+		new_drivers = 1;
+	return NULL;
+}
+
+/* its name stays in QDOS until the next reset */
+const char *MdvRemoveUnit(int fs, int drive)
+{
+	if (qdevs[fs].Present[drive])
+		return "the drive is not empty";
+	if (MdvFilesGone(fs, drive))
+		return "the QL still has files open in it";
+	qdevs[fs].defined[drive] = 0;
+	return NULL;
 }
 
 int file_reopen(struct mdvFile *f, int frk)
@@ -353,6 +698,11 @@ void MdvIO(void)
 		rts();
 		return;
 	}
+	if (MdvIsGone(f)) {
+		*reg = QERR_BM;
+		rts();
+		return;
+	}
 #if 0
   if ( (GET_ISDIR(f) || GET_KEY(f)==1) && (op==5 || op==7 || op==0x49 || op==0x46))
     {
@@ -396,6 +746,12 @@ uw32 mdv_doopen(struct mdvFile *f, int filesys, int drive, int key, uw32 pdb)
 	SET_OPEN(f, false);
 
 	drive--;
+	if (qdevs[filesys].Present[drive] && MdvFilesGone(filesys, drive)) {
+		/* As the driver of the microdrives and the ROM of the Trump
+		 * Card: another medium can not be used until the files of the
+		 * one that was taken out are closed */
+		return QERR_NF;
+	}
 	if (qdevs[filesys].Present[drive]) {
 #ifdef TRACE_OPEN
 		printf("MDVOpen : name %s namelen %d %s\n", NAME_REF(f) + 2,
@@ -543,6 +899,8 @@ noBlock:
 			fcb->next = qdevs[filesys].fcbList[drive];
 			qdevs[filesys].fcbList[drive] = fcb;
 		}
+		SET_MEDIUM(f, qdevs[filesys].medium[drive]);
+		SET_SAVEDLEN(f, GET_EOF(f));
 		SET_OPEN(f, true);
 		SET_ID(f, MDV_ID);
 	} else if (alloc_fcb)
@@ -741,6 +1099,7 @@ void ResetFileDrivers(void)
 		}
 		qdevs[fs].ref = 0;
 	}
+	drivers_linked = new_drivers = 0;
 
 	QDiskReset();
 	StopMotor();
@@ -763,7 +1122,7 @@ Cond FileAlreadyOpen(short drive, int filesys, FileNum fileNum,
 
 	f = qdevs[filesys].FileList[drive];
 	while (f != nil) {
-		if (GET_OPEN(f) && (GET_ISDISK(f) == 1) &&
+		if (GET_OPEN(f) && (GET_ISDISK(f) == 1) && !MdvIsGone(f) &&
 		    GET_FNUMBER(f).file == fileNum.file) {
 			*perm = GET_KEY(f);
 			return true;
@@ -831,9 +1190,12 @@ void MdvClose(void)
 		return;
 	}
 	if (GET_OPEN(f)) {
-		if (GET_ISDISK(f) == 1)
-			QDiskClose(f);
-		else
+		if (GET_ISDISK(f) == 1) {
+			/* CLOSE never fails, but there is nothing to write
+			 * if the disk is not there */
+			if (!MdvIsGone(f))
+				QDiskClose(f);
+		} else
 			FSClose(GET_HFILE(f));
 	}
 

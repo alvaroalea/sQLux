@@ -423,7 +423,7 @@ static long idle_advance(long budget)
 int uqlxSpeed = 0;
 
 /* Request from the keyboard (host thread), served by QLRun between two
- * instructions: F10 toggles between the configured speed and unlimited
+ * instructions: F12 toggles between the configured speed and unlimited
  * speed. */
 extern uint64_t ql_frame_end;     // iexl_general.c
 /* Cycle at which the current frame begins. The 68008 only stops between two
@@ -433,10 +433,11 @@ extern uint64_t ql_frame_end;     // iexl_general.c
 uint64_t ql_frame_origin = 0;
 extern void hw_trace_vsync_late(uint64_t late);   // general.c
 SDL_AtomicInt speed_toggle_request;
-/* F12 resets the QL: also asked from the host thread and served by QLRunStep
+/* CTRL F12 resets the QL: also asked from the host thread and served by QLRunStep
  * between two instructions, when no ROM call of the emulator is running */
 SDL_AtomicInt reset_request;
 extern void emulatorReset(void);  // src/emulator_init.c
+extern void mediaServe(void);     // media.c, the same for the media
 
 void emulatorRequestReset(void)
 {
@@ -457,7 +458,7 @@ int qdos_idle_request = 0;
  *
  * QLRun() runs one step and blocks on the tick if needed.
  */
-static int speed_cfg;           // speed restored by F10
+static int speed_cfg;           // speed restored by F12
 // Frame budget in 68008 clock cycles actually consumed (SPEED = 1 ->
 // 7.5 MHz: 149760 cycles per PAL frame, 124188 per NTSC frame).
 // idle_advance also adds to ql_cycles, so time spent stopped is
@@ -485,6 +486,8 @@ int QLRunStep(void)
         printf("QL reset\n");
         fflush(stdout);
     }
+
+    mediaServe();
 
     if (SDL_GetAtomicInt(&speed_toggle_request)) {
         SDL_SetAtomicInt(&speed_toggle_request, 0);

@@ -48,6 +48,7 @@
 
 typedef struct {
     uint16_t *data;
+    char    *path;              // the last image that was in the drive
     uint32_t mdv_end;
     uint32_t mem_addr;
     bool     present;
@@ -79,6 +80,7 @@ typedef struct {
 static MDVDrive drives[MDV_MAX_DRIVES];
 
 static MDVDrive *mdv_selected_drive(void);
+static void mdv_update_gap_irq(void);
 
 // ZX8302 registers
 static uint8_t mdv_sel = 0;
@@ -174,55 +176,77 @@ void mdv_reset(void) {
     }
 }
 
-int mdv_load(int drive, const char *path) {
-    if (drive < 0 || drive >= MDV_MAX_DRIVES || !path) return -1;
-
+// Reads the image and, only if it is good, puts it in the drive
+static const char *load_tape(int drive, const char *path) {
+    MDVDrive *d = &drives[drive];
     FILE *f = fopen(path, "rb");
-    if (!f) return -1;
+    if (!f) return "the file can not be opened";
 
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
 
-    if (size <= 0 || size > (long)(MDV_MAX_WORDS * 2)) {
+    // Only whole sectors: a floppy, a hard disk or the other formats of
+    // cartridge images (MDI, Mdv*Dump) are not a tape
+    if (size <= 0 || size > (long)(MDV_MAX_WORDS * 2) ||
+        size % (MDV_WORDS_PER_SEC * 2)) {
         fclose(f);
-        return -1;
+        return "it is not a cartridge image of 686 bytes per sector";
     }
 
     uint8_t *raw_buf = (uint8_t *)malloc(size);
-    if (!raw_buf) {
-        fclose(f);
-        return -1;
-    }
-
-    if (fread(raw_buf, 1, size, f) != (size_t)size) {
+    char *name = strdup(path);
+    if (!raw_buf || !name || fread(raw_buf, 1, size, f) != (size_t)size) {
         free(raw_buf);
+        free(name);
         fclose(f);
-        return -1;
+        return "the file can not be read";
     }
     fclose(f);
 
     uint32_t words = (uint32_t)(size / 2);
     for (uint32_t i = 0; i < words; i++) {
-        drives[drive].data[i] = ((uint16_t)raw_buf[i * 2] << 8) | raw_buf[i * 2 + 1];
+        d->data[i] = ((uint16_t)raw_buf[i * 2] << 8) | raw_buf[i * 2 + 1];
     }
     free(raw_buf);
 
-    drives[drive].mdv_end = words - 1;
-    drives[drive].present = true;
-    mdv_reset_tape_state(&drives[drive]);
+    d->mdv_end = words - 1;
+    d->present = true;
+    d->mdv_data_valid = 0;
+    free(d->path);
+    d->path = name;
+    mdv_reset_tape_state(d);
 
     printf("[MDV] Drive %d loaded: '%s' (%u words / %ld bytes)\n",
            drive + 1, path, words, size);
-    return 0;
+    return NULL;
 }
 
-void mdv_unload(int drive) {
-    if (drive >= 0 && drive < MDV_MAX_DRIVES) {
+int mdv_load(int drive, const char *path) {
+    if (drive < 0 || drive >= MDV_MAX_DRIVES || !path) return -1;
+    return load_tape(drive, path) ? -1 : 0;
+}
+
+// The image is never written, so there is nothing to save in the old one. The
+// ROM finds out by itself: it reads the headers of the new cartridge, or a
+// permanent gap if the drive is empty.
+const char *mdv_change(int drive, const char *path) {
+    mdv_sync();
+    if (path) {
+        const char *bad = load_tape(drive, path);
+        if (bad) return bad;
+    } else {
         drives[drive].present = false;
-        drives[drive].mdv_end = 0;
         drives[drive].rx_ready = false;
+        drives[drive].mdv_data_valid = 0;
     }
+    mdv_update_gap_irq();
+    return NULL;
+}
+
+const char *mdv_path(int drive, bool *present) {
+    *present = drives[drive].present;
+    return drives[drive].path;
 }
 
 void mdv_set_reverse(int drive, bool reverse) {

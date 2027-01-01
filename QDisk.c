@@ -21,6 +21,7 @@
 
 #include "QDisk.h"
 #include "mdvimg.h"
+#include "media.h"
 #include "QFilesPriv.h"
 #include "QL.h"
 #include "QL_config.h"
@@ -210,6 +211,18 @@ void FlushSectors()
 	}
 }
 
+/* write what is in the buffers of curr_flpfcb and close it */
+static void CloseImage(void)
+{
+	if (curr_flpfcb->isValid && curr_flpfcb->buffer != nil)
+		FlushSectors();
+	close(curr_flpfcb->refNum);
+	free(curr_flpfcb->buffer);
+	free(curr_flpfcb->si);
+	free(curr_flpfcb);
+	curr_flpfcb = NULL;
+}
+
 /* routine called every few seconds to close open devices */
 /* - to allow diskswapping */
 void TestCloseDevs()
@@ -247,14 +260,7 @@ void QDiskReset(void)
 		for (k = 0; k < 8; k++)
 			if ((qdevs[i].Where[k] == 1) &&
 			    (curr_flpfcb = qdevs[i].flpp[k])) {
-				if (curr_flpfcb->isValid &&
-				    curr_flpfcb->buffer != nil)
-					FlushSectors();
-				close(curr_flpfcb->refNum);
-				free(curr_flpfcb->buffer);
-				free(curr_flpfcb->si);
-				free(curr_flpfcb);
-
+				CloseImage();
 				qdevs[i].flpp[k] = NULL;
 			}
 	curr_flpfcb = NULL;
@@ -460,6 +466,8 @@ static OSErr MdvLoadMap(void)
 	       mdvimg_format_name(&curr_flpfcb->img));
 	free(curr_flpfcb->buffer);
 	free(curr_flpfcb->si);
+	curr_flpfcb->buffer = nil;
+	curr_flpfcb->si = NULL;
 	return QERR_NI;
 }
 
@@ -561,6 +569,151 @@ static OSErr LoadSector0(void)
 
 /* Host OS disk access functions */
 
+/* only one program can use an image */
+static int LockImage(int fd)
+{
+#ifdef NO_LOCK
+	return 0;
+#elif !defined(BSD44)
+	return lockf(fd, F_TLOCK, 1024);
+#else
+	struct flock flk;
+
+	flk.l_start = 0;
+	flk.l_len = 1024;
+	flk.l_type = F_WRLCK;
+	flk.l_whence = SEEK_SET;
+	return fcntl(fd, F_SETLK, &flk);
+#endif
+}
+
+/* numbers that the driver uses without a check */
+static Cond GoodHeader(const char *b, long size)
+{
+	long map;
+
+	if (QDH_ID(b) != (('Q' << 8) | 'L'))
+		return false;
+	if (QDH_VER(b) == (('W' << 8) | 'A'))
+		return QWA_SPC(b) > 0 && QWA_SPM(b) > 0 &&
+		       0x40 + 2L * QWA_CC(b) <= QWA_SPM(b) * 512L &&
+		       QWA_SPM(b) * 512L <= size;
+	if (QDH_VER(b) != (('5' << 8) | 'A') &&
+	    QDH_VER(b) != (('5' << 8) | 'B'))
+		return false;
+	if (QDH_SPB(b) == 0 || QDH_SPT(b) == 0 || QDH_SPT(b) > 18 ||
+	    (QDH_SPC(b) != QDH_SPT(b) && QDH_SPC(b) != 2 * QDH_SPT(b)))
+		return false;
+	map = 96 + 3L * (QDH_TOTAL(b) / QDH_SPB(b));
+	return map > 96 && map <= size;
+}
+
+/*
+ * Is PATH an image that can be put in a drive? Returns what is wrong with it,
+ * or NULL and its identity: what the QL can see of a medium to know if it has
+ * been changed. A cartridge has the name and the random number of FORMAT; a
+ * floppy, also the count of updates; QLWA has no random number, but a count of
+ * updates. The size of the file is there so that the file numbers of the QL
+ * are always good for the map of the new disk.
+ */
+const char *QDiskIdentify(const char *path, unsigned char id[MEDIUM_ID_LEN])
+{
+	struct FLP_FCB fcb, *old = curr_flpfcb;
+	const char *bad = NULL;
+	struct stat st;
+	char head[512];
+	int32_t size;
+	int fd, readonly = 0;
+
+	fd = open(path, O_RDWR | O_BINARY);
+	if (fd < 0 && (errno == EACCES || errno == EROFS)) {
+		fd = open(path, O_RDONLY | O_BINARY);
+		readonly = 1;
+	}
+	if (fd < 0)
+		return "the file can not be opened";
+	if (fstat(fd, &st) < 0 || (S_ISREG(st.st_mode) && st.st_size < 512) ||
+	    DiskRead(fd, head, 512, 0) != 0) {
+		close(fd);
+		return "the file can not be read, or is too small";
+	}
+	if (!readonly && S_ISREG(st.st_mode) && LockImage(fd) < 0) {
+		close(fd);
+		return "the file is in use by another program";
+	}
+
+	memset(id, 0, MEDIUM_ID_LEN);
+	memset(&fcb, 0, sizeof(fcb));
+	fcb.refNum = fd;
+	curr_flpfcb = &fcb;
+	if (QDH_ID(head) == (('Q' << 8) | 'L') && S_ISREG(st.st_mode) &&
+	    !GoodHeader(head, st.st_size)) {
+		bad = "the header of the disk is not good";
+	} else if (LoadSector0() != 0) {
+		bad = "it is not a disk or cartridge image";
+	} else if (is_mdv()) {
+		memcpy(id, "MDV", 4);
+		memcpy(id + 4, fcb.img.name, 10);
+		memcpy(id + 14, fcb.img.rnd, 2);
+	} else {
+		memcpy(id, head, is_qlwa() ? 0x20 : 0x14);
+	}
+	size = st.st_size / 512;
+	memcpy(id + MEDIUM_ID_LEN - sizeof(size), &size, sizeof(size));
+	free(fcb.buffer);
+	free(fcb.si);
+	curr_flpfcb = old;
+	close(fd);
+	return bad;
+}
+
+extern struct mdvFile *MdvNextOpen(int fs, int drive, struct mdvFile *f);
+
+/* The length of a file is written by CLOSE and FLUSH: if it has grown since
+ * then, put the one of its channel in the directory */
+static void SaveFileLen(struct mdvFile *f)
+{
+	struct fileHeader *h;
+
+	if (GET_ISDIR(f) || GET_SAVEDLEN(f) == GET_EOF(f))
+		return;
+	h = GetFileHeader(GET_FNUMBER(f));
+	if (h) {
+		SET_FLEN(h, GET_EOF(f));
+		RewriteHeader();
+		SET_SAVEDLEN(f, GET_EOF(f));
+	}
+}
+
+/*
+ * The image is taken out of the drive. What the emulator holds is written,
+ * but not what would still be in the memory of a real QL: the files that are
+ * open keep the length that they had when they were opened or flushed.
+ */
+void QDiskRemove(int fs, int drive)
+{
+	struct mdvFile *f = NULL;
+	struct fileHeader *h;
+
+	curr_flpfcb = qdevs[fs].flpp[drive];
+	if (!curr_flpfcb)
+		return;
+	if (curr_flpfcb->isValid && curr_flpfcb->buffer != nil &&
+	    !curr_flpfcb->readonly)
+		while ((f = MdvNextOpen(fs, drive, f)) != NULL) {
+			if (GET_ISDISK(f) != 1 || GET_ISDIR(f) ||
+			    GET_SAVEDLEN(f) >= GET_EOF(f))
+				continue;
+			h = GetFileHeader(GET_FNUMBER(f));
+			if (h) {
+				SET_FLEN(h, GET_SAVEDLEN(f));
+				RewriteHeader();
+			}
+		}
+	CloseImage();
+	qdevs[fs].flpp[drive] = NULL;
+}
+
 OSErr QFOpenDisk(struct mdvFile *f)
 {
 	int fs, drnum, fd;
@@ -609,21 +762,10 @@ OSErr QFOpenDisk(struct mdvFile *f)
 		isdev = (sbuf.st_mode & S_IFBLK) | (sbuf.st_mode & S_IFCHR);
 
 		if (!readonly) {
-#ifndef BSD44
-			res = lockf(fd, F_TLOCK, 1024);
-#else
-			{
-				struct flock flk;
-
-				flk.l_start = 0;
-				flk.l_len = 1024;
-				flk.l_type = F_WRLCK;
-				flk.l_whence = SEEK_SET;
-				res = fcntl(fd, F_SETLK, &flk);
-			}
-#endif
+			res = LockImage(fd);
 			if (res < 0 && !isdev) {
 				perror("could not lock file/device");
+				close(fd);
 				return -1;
 			}
 			if (res < 0 && isdev)
@@ -644,7 +786,12 @@ OSErr QFOpenDisk(struct mdvFile *f)
 		curr_flpfcb->lastSector = nil;
 		curr_flpfcb->counter = 0;
 
+		/* files left open when this disk was taken out, if it is back */
 		curr_flpfcb->file_count = 0;
+		for (struct mdvFile *o = NULL;
+		     (o = MdvNextOpen(fs, drnum, o)) != NULL;)
+			if (GET_ISDISK(o) == 1)
+				curr_flpfcb->file_count++;
 		curr_flpfcb->isdev = isdev;
 		curr_flpfcb->lastclose = -1;
 		curr_flpfcb->readonly = readonly;
@@ -2273,6 +2420,7 @@ OSErr QDiskIO(struct mdvFile *f, short op)
 	case 0x40: /* check pending ops */
 	case 0x41: /* flush buffers */
 #if 1
+		SaveFileLen(f);
 		FlushSectors();
 #else
 		FlushFile(GET_FNUMBER(f));
@@ -2413,6 +2561,7 @@ OSErr QDiskIO(struct mdvFile *f, short op)
 		else {
 			SET_FLEN(h, GET_EOF(f));
 			RewriteHeader();
+			SET_SAVEDLEN(f, GET_EOF(f));
 			*reg = KillFileTail(GET_FNUMBER(f),
 					    (GET_EOF(f) + 511) >> 9);
 		}
@@ -2687,6 +2836,7 @@ void QDiskClose(struct mdvFile *f)
 
 	if (GET_KEY(f) != Q_RDONLY && GET_KEY(f) != Q_DIR &&
 	    (GET_REF(f) != (unsigned)-1)) {
+		SaveFileLen(f);
 		h = GetFileHeader(GET_FNUMBER(f));
 		if (!GET_ISDIR(f)) {
 			if (h) {

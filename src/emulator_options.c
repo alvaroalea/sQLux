@@ -305,8 +305,9 @@ void deviceInstall(sds *device, int count)
 			toupperStr(device[0]);
 			qdevs[idev].qname = strdup(device[0]);
 		}
-		if (ndev && ndev < 9) {
-			if (count > 1) {
+		if (ndev > 0 && ndev < 9) {
+			qdevs[idev].defined[ndev - 1] = 1;
+			if (count > 1 && sdslen(device[1])) {
 				sds fileString;
 
 				if (device[1][0] == '~') {

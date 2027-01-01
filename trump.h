@@ -22,6 +22,14 @@ void trump_rom_changed(void);
 /* Image of the disk in drive unit (1-4). Unit 4 fits the four drives
  * add-on, so all of them have to be attached before the ROM starts */
 void trump_attach(int unit, const char *path);
+/* Change the disk while the QL is running, NULL to take it out. Returns what
+ * is wrong with the new one, and then the old one stays, or NULL. The ROM looks
+ * for the four drives add-on only when it starts: a disk for unit 4 waits for
+ * the reset if it was not fitted */
+const char *trump_change(int unit, const char *path);
+/* The last image that was in the drive, or NULL */
+enum { TRUMP_EMPTY, TRUMP_DISK, TRUMP_NOT_FITTED, TRUMP_WAITS };
+const char *trump_path(int unit, int *state);
 /* The reset line: latches, FDC and drive control */
 void trump_reset(void);
 /* The frame interrupt (50 Hz): the motor timeout of the WD1770 */

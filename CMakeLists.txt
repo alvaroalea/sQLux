@@ -217,6 +217,7 @@ add_executable(
   mcs48.c
   mdv.c
   mdvimg.c
+  media.c
   memaccess.c
   mmodes.c
   pty.c

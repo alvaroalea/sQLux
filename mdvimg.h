@@ -22,6 +22,7 @@ struct mdvimg {
 	int32_t pos[MDVIMG_SECTORS]; /* where each sector is, -1 if missing */
 	int sectors; /* highest sector number present, plus one */
 	uint8_t name[10];
+	uint8_t rnd[2]; /* random number given by FORMAT */
 };
 
 /* 1 if FD is a cartridge image, 0 if it is something else, -1 on error */

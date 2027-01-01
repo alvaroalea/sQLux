@@ -21,7 +21,11 @@ extern "C" {
 void    mdv_init(void);
 void    mdv_reset(void);
 int     mdv_load(int drive, const char *path);
-void    mdv_unload(int drive);
+// Change the cartridge while the QL is running, NULL to take it out. Returns
+// what is wrong with the new one, and then the old one stays, or NULL
+const char *mdv_change(int drive, const char *path);
+// The last one that was in the drive (or NULL)
+const char *mdv_path(int drive, bool *present);
 void    mdv_set_reverse(int drive, bool reverse);
 int     mdv_is_selected(void);
 

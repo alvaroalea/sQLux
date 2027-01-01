@@ -17,6 +17,8 @@
 
 /*extern int schedCount;*/
 extern int HasPTR;
+extern int new_drivers; /* QL_files.c */
+extern void LinkNewDrivers(void);
 
 /* external debugging aid */
 /* replaced by gdb's "qldbg" command */
@@ -233,6 +235,11 @@ void trap2(void)
 
 	//  if (reg[0] == 1 )
 	//    printf("trap2: %s\n",aReg[0]+(char*)memBase+2);
+
+	/* open, format, delete: see QL_files.c */
+	if (new_drivers && ((w8)reg[0] == 1 || (w8)reg[0] == 3 ||
+			    (w8)reg[0] == 4))
+		LinkNewDrivers();
 	exception = 34;
 	extraFlag = true;
 	nInst2 = nInst;

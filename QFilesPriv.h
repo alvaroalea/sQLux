@@ -69,7 +69,11 @@ struct fileHeader *GetFileHeader(FileNum fileNum);
 /*#define _nfn   (_hfileref+4)*/
 #define _QLF_hf_fcb (_QLF_hfileref+4)     /* sizeof == 8 !!*/
 #define _QLF_seekbase (_QLF_hf_fcb+8)
-#define mdvFile_len (_QLF_seekbase+2)
+/* in a 64 bit host SET_POINTER() puts the second half of the pointer 16 bytes
+ * after the first one, in _QLF_hf_fcb+16 to +19 */
+#define _QLF_medium (_QLF_hf_fcb+20)      /* medium where it was opened */
+#define _QLF_savedlen (_QLF_medium+4)     /* length at the last flush */
+#define mdvFile_len (_QLF_savedlen+4)
 
 /* Macros needed to avoid alignment errors on certain architectures  */
 #if 0
@@ -110,6 +114,10 @@ static inline struct mdvFile *GET_NEXT(struct mdvFile *_mdvf_) {
 #define GET_ID(_mdvf_) (RL((Ptr)((Ptr)(_mdvf_)+_QLF_id)))
 #define GET_OPEN(_mdvf_) (RW((Ptr)((Ptr)(_mdvf_)+_QLF_open)))
 #define SET_OPEN(_mdvf_,_val_) (WW((Ptr)((Ptr)(_mdvf_)+_QLF_open),(_val_)))
+#define GET_MEDIUM(_mdvf_) ((w32)RL((Ptr)((Ptr)(_mdvf_)+_QLF_medium)))
+#define SET_MEDIUM(_mdvf_,_val_) (WL((Ptr)((Ptr)(_mdvf_)+_QLF_medium),(_val_)))
+#define GET_SAVEDLEN(_mdvf_) ((w32)RL((Ptr)((Ptr)(_mdvf_)+_QLF_savedlen)))
+#define SET_SAVEDLEN(_mdvf_,_val_) (WL((Ptr)((Ptr)(_mdvf_)+_QLF_savedlen),(_val_)))
 #define GET_DRIVE(_mdvf_) (RW((Ptr)((Ptr)(_mdvf_)+_QLF_drive)))
 #define GET_ISDIR(_mdvf_) (RW((Ptr)((Ptr)(_mdvf_)+_QLF_isdir)))
 #define GET_ISDISK(_mdvf_) (RW((Ptr)((Ptr)(_mdvf_)+_QLF_qlDisk)))

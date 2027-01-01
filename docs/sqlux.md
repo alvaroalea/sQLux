@@ -360,11 +360,13 @@ Fits the Miracle Systems Trump Card disk interface, with the ROM that is named (
 
 * the ROM is at `$10000-$17FFF`, and also at `$C0000-$C7FFF` until the first access to the first one, as the JS ROMs only look for expansions there. The two latches of the card are emulated: after a reset the first access to the ROM port (`$C000-$FFFF`) pages the ROM in at `$C0000`, and the first access to `$10000` pages it out again and locks it until the next reset. This works with Minerva and with the JS ROMs, with any combination of `FAST_STARTUP` and `SKIP_BOOT` (the ROM of the card starts before the F1/F2 screen, and the RAM test is over before the ROM scan).
 * a WD1770 floppy controller at `$1C000` (status/command, track, sector and data in the first four bytes, repeated in the 8K) and the drive control latches at `$1E000` (write only: D0 = DS1, D1 = DS0, D2 = motor on, D3 = head, D4 = DS3, D5 = DS2). The index pulse, the position of every sector in the turn, the spin-up, the step rates and the motor timeout are emulated, in 68008 cycles, so a floppy takes the time it takes on the real thing at `SPEED = 1`. Read Sector, Write Sector, Read Address and Write Track (the format) are implemented; Read Track is not.
-* the drives are the `DEVICE = FLP1` to `FLP4` that are disk images (`qdos-native`, see `DEVICE`); without `FLP4` they are the units 1, 2 and 3 of the plain card (DS0, DS1 and DS3). If `FLP4` is defined, the add-on for four drives is fitted: a 74LS138 that decodes D0 and D1 while the motor is on (units 1 to 4 are D1 D0 = 00, 10, 01 and 11). The ROM detects it when it starts, as TR00 is active with no drive selected, and changes to that way of selecting the drives. Any other `FLPn`, and the ones above 4, are ignored with a warning (the ROM of the card would answer for them, with a medium check, before the host driver). Only double density, 9 sectors per track images (`QL5A`, the same raw image files as the host driver, that can still be used without the card) are supported; a missing file is created empty, a blank disk that the card can `FORMAT`. A read only file is a write protected disk. The images are read and written sector by sector when the ROM asks, so they can be exchanged from outside while the drive is stopped.
+* the drives are the `DEVICE = FLP1` to `FLP4` that are disk images (`qdos-native`, see `DEVICE`); without `FLP4` they are the units 1, 2 and 3 of the plain card (DS0, DS1 and DS3). If `FLP4` is defined, the add-on for four drives is fitted: a 74LS138 that decodes D0 and D1 while the motor is on (units 1 to 4 are D1 D0 = 00, 10, 01 and 11). The ROM detects it when it starts, as TR00 is active with no drive selected, and changes to that way of selecting the drives. Any other `FLPn`, and the ones above 4, are ignored with a warning (the ROM of the card would answer for them, with a medium check, before the host driver). Only double density, 9 sectors per track images (`QL5A`, the same raw image files as the host driver, that can still be used without the card) are supported; a missing file is created empty, a blank disk that the card can `FORMAT`. A read only file is a write protected disk. Any other file, as a QXL.WIN, a microdrive cartridge or a high density disk (`QL5B`), is rejected with a warning and the drive is left empty, as the card would overwrite it with `FORMAT`; a file of 360K or 720K is taken whatever its format is (CP/M, for example). The images are read and written sector by sector when the ROM asks, so they can be exchanged from outside while the drive is stopped.
 
 The ROM of the card only starts if the RAM is more than 256K (it does not on a 128K + 128K QL), so set `RAMTOP` to at least 384.
 
 As on the real card, if there is a disk in unit 1 when the QL starts, the ROM takes the name `MDV1_` for it (to boot from it); use `FLP_USE flp` to have `FLP1_`. The card is reset with the QL.
+
+The ROM has its own RAM disks, `RAM1_` to `RAM8_`, in the memory of the QL, so any `DEVICE = RAMn` is ignored with a warning.
 
 ```
 TRUMPROM = tc219.rom
@@ -382,7 +384,7 @@ QLIONT_AY = 1
 ```
 
 `MDV1` and `MDV2`
-Microdrive cartridge images (`.mdv`, 255 sectors of 686 bytes, as used by the MiSTer QL core). When at least one image is configured, the microdrives are emulated at bit level through the ZX8302 registers ($18020-$18023) and the original microdrive driver of the ROM is used, with the real tape timing: a full revolution of the tape loop takes about 8.3 seconds at `SPEED = 1`. The microdrives are then not mapped to host directories.
+Microdrive cartridge images (`.mdv`, 255 sectors of 686 bytes, as used by the MiSTer QL core). When at least one image is configured, the microdrives are emulated at bit level through the ZX8302 registers ($18020-$18023) and the original microdrive driver of the ROM is used, with the real tape timing: a full revolution of the tape loop takes about 8.3 seconds at `SPEED = 1`. The microdrives are then not mapped to host directories or to other images: any `DEVICE = MDVn` is ignored with a warning. Any other kind of file is rejected, and the drive is left empty.
 
 ```
 MDV1 = games.mdv
@@ -1218,6 +1220,20 @@ An alias for UQLX_RELEASE$ returns the release string.
 
 ## Keys
 
-- F10 toggles between the configured `SPEED` and unlimited speed (`SPEED = 0`).
+- F6 to F10 are `SHIFT F1` to `SHIFT F5`, as in the SPEM keyboards.
 - F11 toggles full screen.
-- F12 resets the QL, as the reset button of the real machine. The files and channels that the QL had open are closed and the ROM boots again.
+- ALT F11 opens the menu to change the media of the drives, see below.
+- F12 toggles between the configured `SPEED` and unlimited speed (`SPEED = 0`).
+- CTRL F12 resets the QL, as the reset button of the real machine. The files and channels that the QL had open are closed and the ROM boots again.
+
+### Changing the media
+
+ALT F11 shows the drives over the picture of the QL, which goes on running. Choose one with the cursor keys and press ENTER to put a disk or cartridge image in it, F for a folder or DEL to leave it empty; the file is chosen in the dialog of the system (in Linux it needs the desktop portal or `zenity`). The new medium is checked first: if it is not good, the old one stays in the drive. ESC or ALT F11 close the menu. The changes are kept after a reset, but they are not written to `sqlux.ini`.
+
+The drives are the ones defined with `DEVICE`, but not the `RAMx` ones, and all the drives of the interfaces that are emulated, full or empty: `MDV1` and `MDV2` if there is an `MDV1` or `MDV2` option, and `FLP1` to `FLP4` with `TRUMPROM`. These only take the files that the hardware could read, not folders. The ROM of the Trump Card looks for the add-on for four drives when it starts, so if `FLP4` was not defined its disk is not there until the next reset (CTRL F12).
+
+`DEVICE = FLP2`, without a path, defines an empty drive to put a disk in it later.
+
+The last line of the menu adds a drive that is not in `sqlux.ini`: write its name, of 2 to 8 letters, and its number, from 1 to 8 (`FLQ2`). It is empty until a file or a folder is put in it, and DEL removes it again when it is empty. `RAMx` gets a new folder in the temporary directory, which is deleted when the emulator ends. There can be 16 different names. A name that already has a driver in the QL, from a ROM or loaded with `LRESPR`, can not be added. Nor can the ones that belong to the ROM of an interface (`MDV` with the options `MDV1` and `MDV2`, `FLP` and `RAM` with `TRUMPROM`, `WIN` with the QubIDE).
+
+As in a real QL, the disk should not be changed with files open. Their channels give `bad or changed medium` until the same medium is back in the drive, what was written since the last `CLOSE` or `FLUSH` is lost if it does not come back (the file keeps its old length), and the files of the new medium can not be opened until the old ones are closed. (In the emulated interfaces it is their ROM that does all this.) The QL knows a medium by its name and its random number (floppies and cartridges) or its count of updates (floppies and QXL.WIN): if two images have them alike, as the copies of a file, the change is not noticed and the files that were open may damage the new one. In folders nothing is lost, as the files are written at once.

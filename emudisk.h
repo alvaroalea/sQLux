@@ -26,6 +26,8 @@ typedef struct
     int clean[8];
     struct FLP_FCB *flpp[8];
     int ref;
+    char defined[8]; /* the unit exists, maybe empty (Present = 0) */
+    int medium[8]; /* which medium is in it, see MdvChangeMedium() */
 } EMUDEV_t;
 
 extern EMUDEV_t qdevs[];

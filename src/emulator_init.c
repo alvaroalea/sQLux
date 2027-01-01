@@ -37,6 +37,7 @@
 #include "qubide.h"
 #include "trump.h"
 #include "emudisk.h"
+#include "media.h"
 #include "expcard.h"
 
 // TODO: fixup iexl_general.h to not break stuff
@@ -85,22 +86,30 @@ static void emulatorStartCPU(void)
 	}
 }
 
-/* The ROM of the QubIDE owns every WINn: it gives them to the partitions of
- * its disks. The host driver must not answer for any of them. */
-static void qubideTakeDrives(void)
+/* The drives NAMEn belong to an emulated interface (WHO) and to its ROM: the
+ * host driver must not answer for any of them. */
+static void takeDrives(const char *name, const char *who)
 {
 	int i, k;
 
+	mediaReserve(name, who);
+
 	for (i = 0; i < MAXDEV; i++) {
-		if (!qdevs[i].qname || strcasecmp(qdevs[i].qname, "WIN"))
+		if (!qdevs[i].qname || strcasecmp(qdevs[i].qname, name))
 			continue;
 		for (k = 0; k < 8; k++) {
+			qdevs[i].defined[k] = 0;
 			if (!qdevs[i].Present[k])
 				continue;
 			fprintf(stderr,
-				"SQLUX WARNING: the QubIDE takes all the WIN drives, DEVICE = WIN%d ignored\n",
-				k + 1);
+				"SQLUX WARNING: %s all the %s drives, DEVICE = %s%d ignored\n",
+				who, name, name, k + 1);
 			qdevs[i].Present[k] = 0;
+			/* a RAM disk: do not make its directory, nor delete
+			 * it at the end */
+			free((char *)qdevs[i].mountPoints[k]);
+			qdevs[i].mountPoints[k] = NULL;
+			qdevs[i].clean[k] = 0;
 		}
 	}
 }
@@ -122,7 +131,8 @@ static int qubideInit(void)
 	if (qubide_init())
 		return -1;
 	if (qubide_has_images())
-		qubideTakeDrives();
+		/* it gives them to the partitions of its disks */
+		takeDrives("WIN", "the QubIDE takes");
 	else
 		fprintf(stderr,
 			"SQLUX WARNING: the QubIDE has no disks (DEVICE = IDEn,file,qubide), its ROM may wait for them\n");
@@ -536,10 +546,13 @@ static void trumpAttachDrives(void)
 {
 	int i, k;
 
+	mediaReserve("FLP", "the Trump Card takes");
+
 	for (i = 0; i < MAXDEV; i++) {
 		if (!qdevs[i].qname || strcasecmp(qdevs[i].qname, "FLP"))
 			continue;
 		for (k = 0; k < 8; k++) {
+			qdevs[i].defined[k] = 0;
 			if (!qdevs[i].Present[k])
 				continue;
 			if (qdevs[i].Where[k] == 1 && k < TRUMP_DRIVES)
@@ -715,19 +728,27 @@ void emulatorInit()
 	sdsfree(ipc_rom_path);
 
 	const char *mdv1_path = emulatorOptionString("mdv1");
+	const char *mdv2_path = emulatorOptionString("mdv2");
+	if (strlen(mdv1_path) || strlen(mdv2_path))
+		takeDrives("MDV", "the options MDV1 and MDV2 take");
+
 	if (strlen(mdv1_path)) {
-		mdv_load(0, mdv1_path);
-		if (emulatorOptionInt("mdv_reverse")) {
-			mdv_set_reverse(0, true);
-		}
+		if (mdv_load(0, mdv1_path))
+			fprintf(stderr,
+				"SQLUX WARNING: MDV1 = %s is not there or is not a cartridge image, the drive is empty\n",
+				mdv1_path);
 	}
 
-	const char *mdv2_path = emulatorOptionString("mdv2");
 	if (strlen(mdv2_path)) {
-		mdv_load(1, mdv2_path);
-		if (emulatorOptionInt("mdv_reverse")) {
-			mdv_set_reverse(1, true);
-		}
+		if (mdv_load(1, mdv2_path))
+			fprintf(stderr,
+				"SQLUX WARNING: MDV2 = %s is not there or is not a cartridge image, the drive is empty\n",
+				mdv2_path);
+	}
+	/* also for the cartridges that are put in later */
+	if (emulatorOptionInt("mdv_reverse")) {
+		mdv_set_reverse(0, true);
+		mdv_set_reverse(1, true);
 	}
 
 	if (strlen(trumprom)) {
@@ -740,6 +761,7 @@ void emulatorInit()
 		}
 		trump_init();
 		trumpAttachDrives();
+		takeDrives("RAM", "the Trump Card takes");
 		printf("[TRUMPROM] Trump Card: ROM at $10000 (and $C0000 until used), WD1770 at $1C000, drive control at $1E000\n");
 	}
 

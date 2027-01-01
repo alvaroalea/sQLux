@@ -164,6 +164,7 @@ int mdvimg_open(int fd, struct mdvimg *img)
 			img->sectors = n + 1;
 		if (n == 0)
 			memcpy(img->name, h + 2, sizeof(img->name));
+			memcpy(img->rnd, h + 12, sizeof(img->rnd));
 	}
 
 	/* sector 0 has the map, that starts with its own entry */

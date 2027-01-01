@@ -156,29 +156,55 @@ static void gal_access(uint32_t a)
 
 typedef struct {
 	int defined; /* a DEVICE FLPn,...,qdos-native has been given */
-	char *path;
+	char *path; /* of the last image */
+	int in; /* it is in the drive */
 	int cyl; /* head position */
 	/* what the image is, see probe() */
 	int disk, wprot, sides, spt, img_spc, cyls;
 	long size;
+	long own; /* size that the card left in the image, see not_floppy() */
 } drive_t;
 
 static drive_t drv[TRUMP_DRIVES];
-static int warned_hd[TRUMP_DRIVES];
+static char *wait4; /* disk for the unit 4, when the add-on is fitted */
+static int warned[TRUMP_DRIVES]; /* about the file that is in the drive */
 
 static int be16(const uint8_t *p)
 {
 	return (p[0] << 8) | p[1];
 }
 
+/* Only what can be a floppy of the card: an empty file (a blank disk), a QL5A
+ * disk, or a file with the size of a disk of 80 tracks and one or two sides,
+ * as there are other formats (CP/M). FORMAT would destroy any other thing.
+ * While the card writes (OWN is the size it left) a disk can have no header and
+ * any size. Returns what is wrong with it, or NULL. */
+static const char *not_floppy(const uint8_t *h, long size, long own)
+{
+	if (size == 0)
+		return NULL;
+	if (size >= 512) {
+		if (!memcmp(h, "QL5B", 4))
+			return "is a high density disk, the Trump Card cannot read it";
+		if (!memcmp(h, "QL5A", 4))
+			return NULL;
+		if (memcmp(h, "QLWA", 4) &&
+		    (size == 80L * 9 * 512 || size == 80L * 18 * 512 ||
+		     size == own))
+			return NULL;
+	}
+	return "is not a floppy disk image";
+}
+
 static void probe(drive_t *d)
 {
 	struct stat st;
 	FILE *fp;
-	uint8_t h[512];
+	uint8_t h[512] = { 0 };
+	const char *bad;
 
 	d->disk = 0;
-	if (!d->defined || stat(d->path, &st) != 0 || !S_ISREG(st.st_mode))
+	if (!d->defined || !d->in || stat(d->path, &st) != 0 || !S_ISREG(st.st_mode))
 		return;
 	d->size = st.st_size;
 	d->wprot = access(d->path, W_OK) != 0;
@@ -186,35 +212,35 @@ static void probe(drive_t *d)
 	d->sides = 2;
 	d->img_spc = 18;
 	d->cyls = 80;
-	if (d->size >= 512 && (fp = fopen(d->path, "rb")) != NULL) {
-		size_t n = fread(h, 1, sizeof(h), fp);
+	if (d->size >= 512) {
+		size_t n;
 
+		if ((fp = fopen(d->path, "rb")) == NULL)
+			return;
+		n = fread(h, 1, sizeof(h), fp);
 		fclose(fp);
-		if (n == sizeof(h) && h[0] == 'Q' && h[1] == 'L') {
-			int unit = (int)(d - drv);
+		if (n != sizeof(h))
+			return;
+	}
+	bad = not_floppy(h, d->size, d->own);
+	if (bad) {
+		if (!warned[d - drv]++)
+			fprintf(stderr, "SQLUX WARNING: TRUMPROM: %s %s\n",
+				d->path, bad);
+		return;
+	}
+	warned[d - drv] = 0;
+	if (!memcmp(h, "QL5A", 4)) {
+		int tracks = be16(h + 30);
 
-			if (h[2] == '5' && h[3] == 'B') {
-				if (!warned_hd[unit]++)
-					fprintf(stderr,
-						"TRUMPROM: %s is a high density disk, the Trump Card cannot read it\n",
-						d->path);
-				return;
-			}
-			if (h[2] == '5' && h[3] == 'A') {
-				int tracks = be16(h + 30);
-
-				if (tracks > 0 && tracks <= MAXCYL)
-					d->cyls = tracks;
-				if (be16(h + 26) == 9 && be16(h + 28) == 9) {
-					/* single sided, with or without the slot
-					 * of the unused side in the image */
-					d->sides = 1;
-					d->img_spc =
-						d->size == (long)d->cyls * 18 * 512 ?
-							18 :
-							9;
-				}
-			}
+		if (tracks > 0 && tracks <= MAXCYL)
+			d->cyls = tracks;
+		if (be16(h + 26) == 9 && be16(h + 28) == 9) {
+			/* single sided, with or without the slot of the unused
+			 * side in the image */
+			d->sides = 1;
+			d->img_spc = d->size == (long)d->cyls * 18 * 512 ? 18 :
+									   9;
 		}
 	}
 	d->disk = 1;
@@ -263,6 +289,7 @@ static void write_track(drive_t *d, int cyl, int side, const uint8_t *b, int n)
 {
 	FILE *fp;
 	long full = 80L * 18 * 512;
+	struct stat st;
 	int i, j;
 
 	if (d->wprot || (fp = open_rw(d)) == NULL)
@@ -305,6 +332,8 @@ static void write_track(drive_t *d, int cyl, int side, const uint8_t *b, int n)
 		}
 	}
 	fclose(fp);
+	if (stat(d->path, &st) == 0)
+		d->own = st.st_size;
 	probe(d);
 }
 
@@ -320,6 +349,7 @@ static int sec_write(drive_t *d, int cyl, int side, int sec, const uint8_t *buf)
 		ok = fseek(fp, off, SEEK_SET) == 0 &&
 		     fwrite(buf, 1, 512, fp) == 512;
 		fclose(fp);
+		d->own = d->size;
 	}
 	return ok;
 }
@@ -1123,11 +1153,107 @@ static void fdc_write(uint64_t now, int reg, uint8_t v)
 	}
 }
 
+static void drive_changed(uint64_t now);
+
 /* the motor or the select lines have changed */
 static void ctl_write(uint64_t now, uint8_t v)
 {
 	fdc_run(now);
 	ctl = v & 0x3F;
+	drive_changed(now);
+}
+
+/* ------------------------------------------------------------------ */
+/* change of disk                                                      */
+
+const char *trump_path(int unit, int *state)
+{
+	drive_t *d = &drv[unit - 1];
+
+	if (unit == 4 && !addon()) {
+		*state = wait4 ? TRUMP_WAITS : TRUMP_NOT_FITTED;
+		return wait4;
+	}
+	*state = d->defined && d->in ? TRUMP_DISK : TRUMP_EMPTY;
+	return d->path;
+}
+
+static const char *check_floppy(const char *path)
+{
+	struct stat st;
+	uint8_t h[512] = { 0 };
+	FILE *fp;
+	size_t n;
+
+	if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    (fp = fopen(path, "rb")) == NULL)
+		return "the file can not be opened";
+	n = fread(h, 1, sizeof(h), fp);
+	fclose(fp);
+	if (st.st_size >= 512 && n != sizeof(h))
+		return "the file can not be read";
+	return not_floppy(h, st.st_size, 0);
+}
+
+const char *trump_change(int unit, const char *path)
+{
+	drive_t *d = &drv[unit - 1];
+	uint64_t now = ql_cycles;
+	char *name = NULL;
+
+	if (path) {
+		const char *bad = check_floppy(path);
+
+		if (bad)
+			return bad;
+		name = strdup(path);
+		if (!name)
+			return "not enough memory";
+	}
+	if (unit == 4 && !addon()) {
+		free(wait4);
+		wait4 = name;
+		return NULL;
+	}
+
+	fdc_run(now);
+	/* A sector or a track under way in this drive is cut: what has not been
+	 * written is lost, and it must not go to the new disk */
+	if (seld() == d && f.busy)
+		switch (f.phase) {
+		case PH_RDATA:
+		case PH_WWAIT:
+		case PH_WDATA:
+			f.crc = 1;
+			f.drq = 0;
+			end_at(now);
+			break;
+		case PH_WT_IDX:
+		case PH_WT_DATA:
+		case PH_WT_TAIL:
+			f.wfault = 1;
+			f.drq = 0;
+			end_at(now);
+			break;
+		default:
+			break;
+		}
+	if (path) {
+		free(d->path);
+		d->path = name;
+		d->defined = 1;
+	}
+	d->in = path != NULL;
+	d->own = 0;
+	warned[unit - 1] = 0;
+	probe(d); /* the head stays where it is */
+	drive_changed(now);
+	return NULL;
+}
+
+/* the disk of the selected drive starts to turn, or stops */
+static void drive_changed(uint64_t now)
+{
 	if (f.phase == PH_SPIN)
 		f.wait_from = now;
 	if (f.phase == PH_STUCK && f.resume && src_index()) {
@@ -1206,6 +1332,13 @@ void trump_reset(void)
 	p13 = 1;
 	p16 = 1;
 	ctl = 0;
+	if (wait4) {
+		/* now the ROM can find the add-on */
+		drv[3].path = wait4;
+		drv[3].defined = drv[3].in = 1;
+		wait4 = NULL;
+		probe(&drv[3]);
+	}
 	fdc_reset();
 }
 
@@ -1233,7 +1366,8 @@ void trump_attach(int unit, const char *path)
 	d = &drv[unit - 1];
 	free(d->path);
 	d->path = strdup(path);
-	d->defined = 1;
+	d->defined = d->in = 1;
+	d->own = 0;
 	d->cyl = 0;
 	if (access(path, F_OK) != 0) {
 		/* a new, blank disk: the ROM formats it */
@@ -1247,6 +1381,8 @@ void trump_attach(int unit, const char *path)
 		}
 	}
 	probe(d);
+	if (!d->disk)
+		d->in = 0;
 	printf("[TRUMPROM] FLP%d = %s%s\n", unit, path,
 	       d->disk ? "" : " (no usable disk)");
 }

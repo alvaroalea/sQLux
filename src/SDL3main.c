@@ -27,6 +27,8 @@
 #include "wasm_support.h"
 #endif
 
+void ResetFileDrivers(void); /* QL_files.c */
+
 static SDL_Thread *emuThread = NULL;
 
 static int unlink_cb(const char *fpath, const struct stat *sb, int typeflag,
@@ -74,6 +76,13 @@ void SDL_AppQuit(void *appstate, SDL_AppResult result)
 	QLdone = 1;
 	if (emuThread)
 		SDL_WaitThread(emuThread, NULL);
+
+	/*
+	 * As in the reset of the QL: close the files that it left open and
+	 * write what the disk images still hold in their buffers. The
+	 * emulation has to be stopped, and the RAM disks still there.
+	 */
+	ResetFileDrivers();
 
 	QLSDLExit();
 #ifdef SQLUX_MCP_BRIDGE
